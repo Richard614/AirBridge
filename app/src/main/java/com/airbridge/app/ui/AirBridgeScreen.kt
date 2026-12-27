@@ -325,18 +325,14 @@ fun AirBridgeScreen(
                         val subtitleText = buildString {
                             append(runtimeState.ipUrl ?: "未连接 Wi-Fi / 热点")
                             if (runtimeState.isVpnActive) {
-                                append(if (runtimeState.isWifiBypassActive) " · 已自动绕过 VPN" else " · VPN 限制中")
+                                append(" · VPN 兼容模式")
                             }
                         }
                         Text(
                             text = subtitleText,
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
-                            color = if (runtimeState.isVpnActive && !runtimeState.isWifiBypassActive) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 },

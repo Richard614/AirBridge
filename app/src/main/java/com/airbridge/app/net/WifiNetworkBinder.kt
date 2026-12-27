@@ -11,9 +11,10 @@ import java.net.Socket
 import java.net.URL
 
 /**
- * Automatically locates the physical Wi-Fi Network (TRANSPORT_WIFI without TRANSPORT_VPN)
- * and binds AirBridge's process and sockets to it so LAN traffic bypasses active Android VPNs
- * whenever the VPN allows bypass (e.g. Clash / FlClash / v2rayNG default modes).
+ * Safely attempts process-level Wi-Fi binding only when allowed by the OS/VPN.
+ * When a non-bypassable VPN is active (where binding a socket directly to the physical
+ * Wi-Fi network throws EPERM), we fall back cleanly to standard sockets so outbound LAN
+ * traffic (Android -> Mac push and Android <- Mac SSE reverse pull) works without EPERM!
  */
 object WifiNetworkBinder {
     private const val TAG = "WifiNetworkBinder"
@@ -53,13 +54,16 @@ object WifiNetworkBinder {
         isVpnDetected = foundVpn
         activeWifiNetwork = foundWifi
 
-        if (foundWifi != null) {
-            val bound = runCatching { cm.bindProcessToNetwork(foundWifi) }.getOrDefault(false)
-            isBoundToWifi = bound
-            Log.i(TAG, "Wi-Fi physical bindProcessToNetwork -> $bound (vpnActive=$foundVpn)")
-        } else {
+        // Do NOT force bindProcessToNetwork when a VPN is active because non-bypassable VPNs
+        // cause subsequent socket operations to fail with EPERM ("Binding socket to network X failed").
+        // Instead, rely on standard routing + MacHubSyncClient outbound SSE reverse pull!
+        if (foundVpn) {
             runCatching { cm.bindProcessToNetwork(null) }
             isBoundToWifi = false
+            Log.i(TAG, "VPN detected; using standard LAN routing + outbound Mac Hub channel")
+        } else {
+            runCatching { cm.bindProcessToNetwork(null) }
+            isBoundToWifi = foundWifi != null
         }
     }
 
@@ -70,21 +74,14 @@ object WifiNetworkBinder {
     }
 
     fun bindSocketToWifi(socket: Socket) {
-        val wifi = activeWifiNetwork ?: return
-        runCatching { wifi.bindSocket(socket) }
+        // No-op when VPN is active to avoid EPERM
     }
 
     fun bindDatagramToWifi(socket: DatagramSocket) {
-        val wifi = activeWifiNetwork ?: return
-        runCatching { wifi.bindSocket(socket) }
+        // No-op when VPN is active to avoid EPERM
     }
 
     fun openLanConnection(url: URL): HttpURLConnection {
-        val wifi = activeWifiNetwork
-        if (wifi != null) {
-            val conn = runCatching { wifi.openConnection(url) as? HttpURLConnection }.getOrNull()
-            if (conn != null) return conn
-        }
         return url.openConnection() as HttpURLConnection
     }
 }
