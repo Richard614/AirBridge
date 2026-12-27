@@ -1,0 +1,20 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+
+# IDE & OS files
+.idea/
+*.iml
+local.properties
+.DS_Store
+
+# Local preview server runtime files
+.preview_data/
+__pycache__/
+*.pyc
