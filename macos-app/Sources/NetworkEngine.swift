@@ -512,7 +512,7 @@ final class NetworkEngine: NSObject {
             sendJson(fd, 401, "{\"ok\":false,\"error\":\"会话失效\"}")
             return
         }
-        let items = store.itemsForPeer(peer.id).prefix(50)
+        let items = store.hubItemsForPeer(peer.id).prefix(50)
         let itemsJson = items.map { AppStore.transferToJsonString($0) }.joined(separator: ",")
         let encodedTok = peer.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? peer.token
         let shortcutUrl = "\(store.bestUrl)/api/quick-upload?token=\(encodedTok)"
@@ -663,7 +663,7 @@ final class NetworkEngine: NSObject {
             return
         }
         guard let item = store.transferById(itemId),
-              item.contactId == peer.id,
+              (item.isShared || item.contactId == peer.id || item.contactId == "*"),
               let path = item.localPath,
               FileManager.default.fileExists(atPath: path),
               let fh = FileHandle(forReadingAtPath: path) else {
@@ -712,6 +712,121 @@ final class NetworkEngine: NSObject {
             if !sendAll(fd, chunk) { break }
             remaining -= Int64(chunk.count)
         }
+    }
+
+    // MARK: - Direct Mac -> Android App HTTP Push
+
+    private func ensureAndroidSessionToken(ip: String, port: Int) -> String? {
+        if let cached = store.getAndroidToken(for: ip), !cached.isEmpty {
+            return cached
+        }
+        guard let url = URL(string: "http://\(ip):\(port)/api/guest/hello") else { return nil }
+        var req = URLRequest(url: url, timeoutInterval: 6)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let bodyObj: [String: String] = [
+            "deviceName": store.settings.deviceName,
+            "deviceModel": "macOS · 灵犀隔空"
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: bodyObj)
+
+        let sem = DispatchSemaphore(value: 0)
+        var resultToken: String? = nil
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            defer { sem.signal() }
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let tok = obj["token"] as? String, !tok.isEmpty {
+                resultToken = tok
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 7)
+        if let tok = resultToken {
+            store.setAndroidToken(tok, for: ip)
+        }
+        return resultToken
+    }
+
+    func pushFileToAndroid(ip: String, port: Int, fileUrl: URL) -> (Bool, String) {
+        guard let token = ensureAndroidSessionToken(ip: ip, port: port) else {
+            return (false, "无法连上安卓端端口（可能被安卓 VPN 或路由器拦截）")
+        }
+        guard let url = URL(string: "http://\(ip):\(port)/api/upload") else {
+            return (false, "地址无效")
+        }
+        let fileName = fileUrl.lastPathComponent
+        let encodedName = fileName.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? fileName
+        let mime = AppStore.guessMime(fileName)
+
+        var req = URLRequest(url: url, timeoutInterval: 90)
+        req.httpMethod = "POST"
+        req.setValue(token, forHTTPHeaderField: "X-Contact-Token")
+        req.setValue(encodedName, forHTTPHeaderField: "X-File-Name")
+        req.setValue(mime, forHTTPHeaderField: "X-Mime-Type")
+        req.setValue(mime, forHTTPHeaderField: "Content-Type")
+
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        var msg = "发送失败"
+        URLSession.shared.uploadTask(with: req, fromFile: fileUrl) { data, resp, err in
+            defer { sem.signal() }
+            if let err = err {
+                msg = err.localizedDescription
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code >= 200 && code < 300 {
+                ok = true
+                msg = "已送达安卓"
+            } else if code == 401 {
+                self.store.setAndroidToken("", for: ip)
+                msg = "安卓会话已重置，请重试"
+            } else {
+                if let data = data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let e = obj["error"] as? String {
+                    msg = e
+                } else {
+                    msg = "安卓返回状态码 \(code)"
+                }
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 95)
+        return (ok, msg)
+    }
+
+    func pushTextToAndroid(ip: String, port: Int, text: String) -> (Bool, String) {
+        guard let token = ensureAndroidSessionToken(ip: ip, port: port) else {
+            return (false, "无法连上安卓端端口")
+        }
+        guard let url = URL(string: "http://\(ip):\(port)/api/text") else {
+            return (false, "地址无效")
+        }
+        var req = URLRequest(url: url, timeoutInterval: 15)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(token, forHTTPHeaderField: "X-Contact-Token")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text])
+
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        var msg = "发送失败"
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let err = err {
+                msg = err.localizedDescription
+                return
+            }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code >= 200 && code < 300 {
+                ok = true
+                msg = "已送达安卓"
+            } else {
+                msg = "安卓返回状态码 \(code)"
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 18)
+        return (ok, msg)
     }
 
     // MARK: - Mac Side Effects (Clipboard + Auto-Open Webpage + Native Notification!)

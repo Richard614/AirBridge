@@ -53,6 +53,7 @@ struct MacTransferItem: Identifiable, Codable, Equatable {
     var peerKind: MacPeerKind
     var peerToken: String?
     var isFromTrustedContact: Bool
+    var isShared: Bool
     let fileName: String
     let mimeType: String
     let sizeBytes: Int64
@@ -60,6 +61,76 @@ struct MacTransferItem: Identifiable, Codable, Equatable {
     let localPath: String?
     let createdAt: Date
     var downloadedByPeer: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, direction, kind, contactId, contactName, peerModel, peerIp, peerPort, peerKind, peerToken
+        case isFromTrustedContact, isShared, fileName, mimeType, sizeBytes, textContent, localPath, createdAt, downloadedByPeer
+    }
+
+    init(
+        id: String,
+        direction: MacTransferDirection,
+        kind: MacTransferKind,
+        contactId: String,
+        contactName: String,
+        peerModel: String,
+        peerIp: String?,
+        peerPort: Int?,
+        peerKind: MacPeerKind,
+        peerToken: String?,
+        isFromTrustedContact: Bool,
+        isShared: Bool = true,
+        fileName: String,
+        mimeType: String,
+        sizeBytes: Int64,
+        textContent: String?,
+        localPath: String?,
+        createdAt: Date,
+        downloadedByPeer: Bool
+    ) {
+        self.id = id
+        self.direction = direction
+        self.kind = kind
+        self.contactId = contactId
+        self.contactName = contactName
+        self.peerModel = peerModel
+        self.peerIp = peerIp
+        self.peerPort = peerPort
+        self.peerKind = peerKind
+        self.peerToken = peerToken
+        self.isFromTrustedContact = isFromTrustedContact
+        self.isShared = isShared
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.textContent = textContent
+        self.localPath = localPath
+        self.createdAt = createdAt
+        self.downloadedByPeer = downloadedByPeer
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        direction = try c.decode(MacTransferDirection.self, forKey: .direction)
+        kind = try c.decode(MacTransferKind.self, forKey: .kind)
+        contactId = try c.decode(String.self, forKey: .contactId)
+        contactName = try c.decode(String.self, forKey: .contactName)
+        peerModel = try c.decodeIfPresent(String.self, forKey: .peerModel) ?? "Mobile"
+        peerIp = try c.decodeIfPresent(String.self, forKey: .peerIp)
+        peerPort = try c.decodeIfPresent(Int.self, forKey: .peerPort)
+        peerKind = try c.decodeIfPresent(MacPeerKind.self, forKey: .peerKind) ?? .webSession
+        peerToken = try c.decodeIfPresent(String.self, forKey: .peerToken)
+        isFromTrustedContact = try c.decodeIfPresent(Bool.self, forKey: .isFromTrustedContact) ?? false
+        isShared = try c.decodeIfPresent(Bool.self, forKey: .isShared) ?? true
+        fileName = try c.decode(String.self, forKey: .fileName)
+        mimeType = try c.decode(String.self, forKey: .mimeType)
+        sizeBytes = try c.decode(Int64.self, forKey: .sizeBytes)
+        textContent = try c.decodeIfPresent(String.self, forKey: .textContent)
+        localPath = try c.decodeIfPresent(String.self, forKey: .localPath)
+        createdAt = try c.decode(Date.self, forKey: .createdAt)
+        downloadedByPeer = try c.decodeIfPresent(Bool.self, forKey: .downloadedByPeer) ?? false
+    }
 }
 
 struct MacAppSettings: Codable, Equatable {

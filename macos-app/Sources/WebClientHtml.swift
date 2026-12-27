@@ -117,10 +117,10 @@ enum WebClientHtml {
 
     <div class="card">
       <div class="title">
-        <span>Mac 发给本机的文件与文字</span>
+        <span>三端共享收件箱（Mac / 手机文件互通）</span>
         <button id="refBtn" class="soft sm">刷新</button>
       </div>
-      <div id="inbox" class="list"><div class="muted">已在 Mac「灵犀隔空」窗口上线！可以直接从 Mac 拖文件或点发送给本机。</div></div>
+      <div id="inbox" class="list"><div class="muted">已在 Mac「灵犀隔空」窗口上线！Mac 发来的文件，或其他手机发到 Mac 的文件，都会实时出现在这里直接下载/存相册。</div></div>
     </div>
 
     <div class="card muted">
@@ -164,6 +164,7 @@ enum WebClientHtml {
         const d = await res.json();
         if (!d.ok) return;
         token = d.token;
+        myContactId = d.contactId || '';
         localStorage.setItem('ab_mac_tok', token);
         $('macName').textContent = d.macName || 'Mac';
         $('sub').textContent = `${d.contactName} ↔ ${d.macName}`;
@@ -179,6 +180,7 @@ enum WebClientHtml {
       const res = await fetch('/api/status', { headers: { 'X-Contact-Token': token } });
       if (res.status === 401) return hello();
       const d = await res.json();
+      myContactId = (d.contact && d.contact.id) || myContactId;
       $('macName').textContent = d.macName || 'Mac';
       $('trust').textContent = d.contact.isTrusted ? '已登记联络人' : '局域网直连';
       renderInbox(d.items || []);
@@ -198,19 +200,22 @@ enum WebClientHtml {
       es.onerror = () => { $('dot').className = 'dot'; $('conn').textContent = '重连中...'; };
     }
 
+    let myContactId = '';
     function renderInbox(items) {
-      const out = items.filter(i => i.direction === 'OUTGOING');
+      // Show all files/texts from Mac OR from other phones (hide only items uploaded by this very device)
+      const incomingForMe = items.filter(i => i.direction === 'OUTGOING' || (i.direction === 'INCOMING' && i.contactId !== myContactId));
       const box = $('inbox');
-      if (!out.length) {
-        box.innerHTML = '<div class="muted">已在 Mac「灵犀隔空」窗口上线！从 Mac 拖文件或点发送即可秒到本机。</div>';
+      if (!incomingForMe.length) {
+        box.innerHTML = '<div class="muted">暂无可接收文件。在 Mac 拖入文件发送，或从另一台手机发文件给 Mac，这里会立刻弹出！</div>';
         return;
       }
       box.innerHTML = '';
-      out.forEach(item => {
+      incomingForMe.forEach(item => {
         const el = document.createElement('div');
         el.className = 'item';
+        const fromLabel = item.direction === 'OUTGOING' ? 'Mac → 本机' : `${item.contactName || '另一台手机'} → 共享池`;
         if (item.kind === 'TEXT') {
-          el.innerHTML = `<div class="title" style="margin:0"><span>来自 Mac 的文字</span><span class="badge b-out">Mac → 本机</span></div>
+          el.innerHTML = `<div class="title" style="margin:0"><span>文本 / 网页消息</span><span class="badge b-out">${esc(fromLabel)}</span></div>
             <div style="white-space:pre-wrap;word-break:break-word;font-size:14px">${esc(item.textContent || '')}</div>`;
           const b = document.createElement('button');
           b.className = 'primary sm'; b.textContent = '复制文字';
@@ -222,7 +227,7 @@ enum WebClientHtml {
           el.appendChild(b);
         } else {
           const url = `/api/download/${encodeURIComponent(item.id)}?token=${encodeURIComponent(token)}`;
-          el.innerHTML = `<div class="title" style="margin:0"><span>${esc(item.fileName)}</span><span class="badge b-out">${fmtSize(item.sizeBytes)}</span></div>`;
+          el.innerHTML = `<div class="title" style="margin:0"><span>${esc(item.fileName)}</span><span class="badge b-out">${esc(fromLabel)} · ${fmtSize(item.sizeBytes)}</span></div>`;
           if ((item.mimeType || '').startsWith('image/')) {
             const img = document.createElement('img'); img.className = 'preview'; img.src = url + '&inline=1'; el.appendChild(img);
           }

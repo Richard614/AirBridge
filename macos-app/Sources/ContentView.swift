@@ -306,11 +306,28 @@ struct ContentView: View {
                     }
 
                     if stagedCount > 0 {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 10) {
                             Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
                             Text(stagedSummaryText)
                                 .font(.callout)
                                 .fontWeight(.medium)
+                            Spacer()
+                            Button {
+                                sendStagedTo(
+                                    targetId: "*",
+                                    targetName: "所有手机（共享池）",
+                                    peerModel: "Shared Hub",
+                                    peerKind: .webSession,
+                                    ip: nil,
+                                    port: nil,
+                                    token: nil,
+                                    isTrusted: true
+                                )
+                            } label: {
+                                Label("发到共享池（iPhone/安卓均可领）", systemImage: "paperplane.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
                         }
                         .padding(10)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -506,6 +523,11 @@ struct ContentView: View {
                                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
                                 }
                                 .controlSize(.small)
+                                Button("转给手机") {
+                                    store.forwardItemToAllPhones(item)
+                                    showToast("已推送到三端共享池，手机打开即可下载")
+                                }
+                                .controlSize(.small)
                             }
                             if !item.isFromTrustedContact && !store.contacts.contains(where: { $0.id == item.contactId }) {
                                 Button("+ 联络人") {
@@ -669,30 +691,82 @@ struct ContentView: View {
         let text = store.stagedText
         guard !files.isEmpty || !text.isEmpty else { return }
 
-        var count = 0
+        // Always copy into Mac Shared Hub outbox first so iPhone/web clients can download immediately too!
+        var queuedCount = 0
+        var firstError: String? = nil
+        var queuedFileUrls: [URL] = []
+
         if !text.isEmpty {
             _ = store.queueOutgoingText(to: targetId, targetName: targetName, isTrusted: isTrusted, text: text)
-            count += 1
+            queuedCount += 1
         }
         for url in files {
-            if store.queueOutgoingFile(to: targetId, targetName: targetName, isTrusted: isTrusted, fileUrl: url) != nil {
-                count += 1
+            switch store.queueOutgoingFile(to: targetId, targetName: targetName, isTrusted: isTrusted, fileUrl: url) {
+            case .success(let item):
+                queuedCount += 1
+                if let p = item.localPath {
+                    queuedFileUrls.append(URL(fileURLWithPath: p))
+                }
+            case .failure(let err):
+                firstError = err.localizedDescription
             }
         }
+
+        if queuedCount == 0 {
+            showToast(firstError ?? "无法读取所选文件，请重试")
+            return
+        }
+
         store.stagedFileUrls.removeAll()
         store.stagedText = ""
-        showToast("已推送 \(count) 项给 \(targetName)")
 
-        if !isTrusted {
-            store.offerAddContactIfNeeded(
-                peerId: targetId,
-                peerName: targetName,
-                deviceModel: peerModel,
-                token: token ?? targetId,
-                ip: ip,
-                port: port,
-                peerKind: peerKind
-            )
+        // If target is an Android app peer (e.g. Samsung S25), ALSO actively push directly to its HTTP server!
+        if peerKind == .androidApp, let targetIp = ip, !targetIp.isEmpty {
+            let targetPort = (port ?? 8765) > 0 ? (port ?? 8765) : 8765
+            showToast("正在直推给 \(targetName)...")
+            DispatchQueue.global(qos: .userInitiated).async {
+                var pushed = 0
+                var lastErr: String? = nil
+                if !text.isEmpty {
+                    let (ok, err) = NetworkEngine.shared.pushTextToAndroid(ip: targetIp, port: targetPort, text: text)
+                    if ok { pushed += 1 } else { lastErr = err }
+                }
+                for localUrl in queuedFileUrls {
+                    let (ok, err) = NetworkEngine.shared.pushFileToAndroid(ip: targetIp, port: targetPort, fileUrl: localUrl)
+                    if ok { pushed += 1 } else { lastErr = err }
+                }
+                DispatchQueue.main.async {
+                    if pushed > 0 {
+                        self.showToast("已直接送达 \(targetName)（\(pushed) 项）✓")
+                    } else {
+                        self.showToast("直推安卓受阻（\(lastErr ?? "网络拦截")），已存入共享池供手机浏览器下载")
+                    }
+                    if !isTrusted {
+                        self.store.offerAddContactIfNeeded(
+                            peerId: targetId,
+                            peerName: targetName,
+                            deviceModel: peerModel,
+                            token: token ?? targetId,
+                            ip: ip,
+                            port: port,
+                            peerKind: peerKind
+                        )
+                    }
+                }
+            }
+        } else {
+            showToast("已推送 \(queuedCount) 项给 \(targetName)（手机页面已实时弹出）")
+            if !isTrusted && targetId != "*" {
+                store.offerAddContactIfNeeded(
+                    peerId: targetId,
+                    peerName: targetName,
+                    deviceModel: peerModel,
+                    token: token ?? targetId,
+                    ip: ip,
+                    port: port,
+                    peerKind: peerKind
+                )
+            }
         }
     }
 

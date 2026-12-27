@@ -4,21 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Concentric AirDrop-style wave arcs -->
+    <!-- Matches macOS AppIcon: clean concentric wave arcs + solid center dot, centered in adaptive safe zone -->
     <path
-        android:pathData="M30,68 A26,26 0 1,1 78,68"
-        android:strokeWidth="5.5"
+        android:pathData="M30.5,69.5 A27,27 0 1,1 77.5,69.5"
+        android:strokeWidth="6.2"
         android:strokeColor="#FFFFFF"
         android:strokeLineCap="round" />
     <path
-        android:pathData="M38.5,64 A16.5,16.5 0 1,1 69.5,64"
-        android:strokeWidth="5.5"
+        android:pathData="M39.5,64.8 A16.8,16.8 0 1,1 68.5,64.8"
+        android:strokeWidth="6.2"
         android:strokeColor="#FFFFFF"
         android:strokeLineCap="round" />
     <path
         android:fillColor="#FFFFFF"
-        android:pathData="M54,48 A6,6 0 1,0 54,60 A6,6 0 1,0 54,48 Z" />
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M54,63 L46,79 L62,79 Z" />
+        android:pathData="M54,50 A6.2,6.2 0 1,0 54,62.4 A6.2,6.2 0 1,0 54,50 Z" />
 </vector>

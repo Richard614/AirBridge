@@ -23,6 +23,7 @@ final class AppStore: ObservableObject {
     private let stateFileUrl: URL
     private let queue = DispatchQueue(label: "com.airbridge.mac.store", qos: .userInitiated)
     private var guestSessionsByToken: [String: MacNearbyPeer] = [:]
+    private var androidTokensByIp: [String: String] = [:]
     private var sseCallbacks: [UUID: (String, String) -> Void] = [:]
 
     var bestUrl: String {
@@ -56,6 +57,16 @@ final class AppStore: ObservableObject {
         self.bonjourHost = rawHost.hasSuffix(".local") ? rawHost : "\(rawHost).local"
 
         loadFromDisk()
+    }
+
+    // MARK: - Android Push Token Cache
+
+    func getAndroidToken(for ip: String) -> String? {
+        queue.sync { androidTokensByIp[ip] }
+    }
+
+    func setAndroidToken(_ token: String, for ip: String) {
+        queue.sync { androidTokensByIp[ip] = token }
     }
 
     // MARK: - SSE Event Bus
@@ -175,7 +186,7 @@ final class AppStore: ObservableObject {
     func upsertNearbyPeer(_ peer: MacNearbyPeer) {
         DispatchQueue.main.async {
             let matchedContact = self.contacts.first {
-                $0.id == peer.id || $0.token == peer.token || ($0.lastIp == peer.ip && !$0.name.isEmpty)
+                $0.id == peer.id || $0.token == peer.token || ($0.lastIp == peer.ip && $0.peerKind == peer.kind)
             }
             var adjusted = peer
             if let c = matchedContact {
@@ -295,31 +306,53 @@ final class AppStore: ObservableObject {
         }
     }
 
-    // MARK: - Transfers
+    // MARK: - Transfers (Zero Race Condition + 3-Way Shared Hub!)
 
-    func recordTransfer(_ item: MacTransferItem) {
-        DispatchQueue.main.async {
+    func recordTransfer(_ item: MacTransferItem, broadcastToAllWeb: Bool = true) {
+        let updateBlock = {
             self.transfers.insert(item, at: 0)
             if self.transfers.count > 200 {
                 self.transfers = Array(self.transfers.prefix(200))
             }
             self.saveToDiskLocked()
-        }
-        if item.direction == .outgoing {
+            // Emit SSE AFTER transfers array is already updated so /api/status immediately sees it!
             let json = Self.transferToJsonString(item)
-            emitSse(targetPeerId: item.contactId, jsonPayload: "{\"type\":\"new_item\",\"item\":\(json)}")
+            let target = broadcastToAllWeb ? "*" : item.contactId
+            self.emitSse(targetPeerId: target, jsonPayload: "{\"type\":\"new_item\",\"item\":\(json)}")
+        }
+        if Thread.isMainThread {
+            updateBlock()
+        } else {
+            DispatchQueue.main.async(execute: updateBlock)
         }
     }
 
-    func queueOutgoingFile(to targetId: String, targetName: String, isTrusted: Bool, fileUrl: URL) -> MacTransferItem? {
+    func queueOutgoingFile(to targetId: String, targetName: String, isTrusted: Bool, fileUrl: URL) -> Result<MacTransferItem, Error> {
+        let needsScope = fileUrl.startAccessingSecurityScopedResource()
+        defer { if needsScope { fileUrl.stopAccessingSecurityScopedResource() } }
+
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: fileUrl.path, isDirectory: &isDir) else {
+            return .failure(NSError(domain: "AirBridge", code: 1, userInfo: [NSLocalizedDescriptionKey: "找不到文件：\(fileUrl.lastPathComponent)"]))
+        }
+        if isDir.boolValue {
+            return .failure(NSError(domain: "AirBridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "暂不支持直接拖整个文件夹，请先压缩成 zip 或选中里面的文件"]))
+        }
+
         let itemId = UUID().uuidString
         let fileName = fileUrl.lastPathComponent
-        let dest = outboxDir.appendingPathComponent("\(itemId)_\(fileName)")
+        let safeFileName = fileName.replacingOccurrences(of: "/", with: "_")
+        let dest = outboxDir.appendingPathComponent("\(itemId)_\(safeFileName)")
         do {
+            try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: dest.path) {
+                try FileManager.default.removeItem(at: dest)
+            }
             try FileManager.default.copyItem(at: fileUrl, to: dest)
         } catch {
-            return nil
+            return .failure(error)
         }
+
         let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
         let item = MacTransferItem(
             id: itemId,
@@ -327,12 +360,13 @@ final class AppStore: ObservableObject {
             kind: .file,
             contactId: targetId,
             contactName: targetName,
-            peerModel: "Mobile",
+            peerModel: "Shared Hub",
             peerIp: nil,
             peerPort: nil,
             peerKind: .webSession,
             peerToken: nil,
             isFromTrustedContact: isTrusted,
+            isShared: true,
             fileName: fileName,
             mimeType: Self.guessMime(fileName),
             sizeBytes: size,
@@ -341,8 +375,8 @@ final class AppStore: ObservableObject {
             createdAt: Date(),
             downloadedByPeer: false
         )
-        recordTransfer(item)
-        return item
+        recordTransfer(item, broadcastToAllWeb: true)
+        return .success(item)
     }
 
     func queueOutgoingText(to targetId: String, targetName: String, isTrusted: Bool, text: String) -> MacTransferItem {
@@ -352,12 +386,13 @@ final class AppStore: ObservableObject {
             kind: .text,
             contactId: targetId,
             contactName: targetName,
-            peerModel: "Mobile",
+            peerModel: "Shared Hub",
             peerIp: nil,
             peerPort: nil,
             peerKind: .webSession,
             peerToken: nil,
             isFromTrustedContact: isTrusted,
+            isShared: true,
             fileName: "文本消息",
             mimeType: "text/plain",
             sizeBytes: Int64(text.utf8.count),
@@ -366,13 +401,38 @@ final class AppStore: ObservableObject {
             createdAt: Date(),
             downloadedByPeer: false
         )
-        recordTransfer(item)
+        recordTransfer(item, broadcastToAllWeb: true)
         return item
+    }
+
+    func forwardItemToAllPhones(_ item: MacTransferItem) {
+        let forwarded = MacTransferItem(
+            id: UUID().uuidString,
+            direction: .outgoing,
+            kind: item.kind,
+            contactId: "*",
+            contactName: "所有手机",
+            peerModel: "Shared Hub",
+            peerIp: nil,
+            peerPort: nil,
+            peerKind: .webSession,
+            peerToken: nil,
+            isFromTrustedContact: true,
+            isShared: true,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            sizeBytes: item.sizeBytes,
+            textContent: item.textContent,
+            localPath: item.localPath,
+            createdAt: Date(),
+            downloadedByPeer: false
+        )
+        recordTransfer(forwarded, broadcastToAllWeb: true)
     }
 
     func markDownloaded(itemId: String, peerId: String) {
         DispatchQueue.main.async {
-            if let idx = self.transfers.firstIndex(where: { $0.id == itemId && $0.contactId == peerId }) {
+            if let idx = self.transfers.firstIndex(where: { $0.id == itemId }) {
                 self.transfers[idx].downloadedByPeer = true
                 self.saveToDiskLocked()
             }
@@ -383,7 +443,8 @@ final class AppStore: ObservableObject {
         DispatchQueue.main.async {
             if let item = self.transfers.first(where: { $0.id == id }),
                item.direction == .outgoing,
-               let path = item.localPath {
+               let path = item.localPath,
+               path.hasPrefix(self.outboxDir.path) {
                 try? FileManager.default.removeItem(atPath: path)
             }
             self.transfers.removeAll { $0.id == id }
@@ -391,12 +452,13 @@ final class AppStore: ObservableObject {
         }
     }
 
-    func itemsForPeer(_ peerId: String) -> [MacTransferItem] {
-        if Thread.isMainThread {
-            return transfers.filter { $0.contactId == peerId }
-        }
-        return DispatchQueue.main.sync {
-            self.transfers.filter { $0.contactId == peerId }
+    /// Returns items visible to a connected phone in the 3-way LAN hub:
+    /// - All files/texts sent from Mac (to this phone or shared pool)
+    /// - All files/texts uploaded by OTHER phones (so S25 <-> iPhone transfer seamlessly via Mac!)
+    func hubItemsForPeer(_ peerId: String) -> [MacTransferItem] {
+        let all: [MacTransferItem] = Thread.isMainThread ? transfers : DispatchQueue.main.sync { self.transfers }
+        return all.filter { item in
+            item.isShared || item.contactId == peerId || item.contactId == "*"
         }
     }
 
