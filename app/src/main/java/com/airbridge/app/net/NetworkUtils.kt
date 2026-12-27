@@ -18,8 +18,8 @@ object NetworkUtils {
     )
 
     /**
-     * Collects all usable local IPv4 addresses across Wi-Fi (wlan*),
-     * Android personal hotspot (ap*/swlan*), and USB/Ethernet interfaces,
+     * Collects all usable local IPv4 addresses across Wi-Fi (wlan),
+     * Android personal hotspot (ap / swlan), and USB/Ethernet interfaces,
      * sorted so the best LAN/hotspot address comes first.
      */
     fun getLocalIpv4Addresses(): List<String> {
