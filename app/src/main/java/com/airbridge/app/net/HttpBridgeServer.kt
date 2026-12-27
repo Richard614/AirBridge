@@ -10,6 +10,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
+import android.net.Uri
 import android.util.Log
 import com.airbridge.app.data.ContactRepository
 import com.airbridge.app.model.IncomingApprovalRequest
@@ -707,34 +708,42 @@ class HttpBridgeServer(
         output: OutputStream
     ) {
         val item = repository.getTransferById(itemId)
-        if (item == null || item.contactId != identity.id || item.localPath.isNullOrBlank()) {
+        if (item == null || item.contactId != identity.id) {
             writeError(output, 404, "文件不存在或已被清理")
             return
         }
-        val file = File(item.localPath)
-        if (!file.exists()) {
-            writeError(output, 404, "本地缓存文件已移除")
-            return
+
+        val localFile = item.localPath?.let { File(it) }?.takeIf { it.exists() }
+        val uri = item.contentUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+
+        val totalLen = when {
+            localFile != null -> localFile.length()
+            uri != null -> runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: item.sizeBytes
+            }.getOrDefault(item.sizeBytes).coerceAtLeast(0L)
+            else -> {
+                writeError(output, 404, "源文件已移动或不可读取")
+                return
+            }
         }
 
-        val totalLen = file.length()
         val rangeHeader = req.headers["range"]
         var start = 0L
-        var end = totalLen - 1L
+        var end = (totalLen - 1L).coerceAtLeast(0L)
         var partial = false
 
-        if (rangeHeader != null && rangeHeader.startsWith("bytes=")) {
+        if (rangeHeader != null && rangeHeader.startsWith("bytes=") && totalLen > 0L) {
             val parts = rangeHeader.removePrefix("bytes=").split('-')
             val parsedStart = parts.getOrNull(0)?.toLongOrNull()
             val parsedEnd = parts.getOrNull(1)?.toLongOrNull()
             if (parsedStart != null) {
-                start = parsedStart.coerceIn(0L, (totalLen - 1L).coerceAtLeast(0L))
-                end = (parsedEnd ?: (totalLen - 1L)).coerceIn(start, (totalLen - 1L).coerceAtLeast(0L))
+                start = parsedStart.coerceIn(0L, totalLen - 1L)
+                end = (parsedEnd ?: (totalLen - 1L)).coerceIn(start, totalLen - 1L)
                 partial = true
             }
         }
 
-        val contentLen = (end - start + 1L).coerceAtLeast(0L)
+        val contentLen = if (totalLen > 0L) (end - start + 1L).coerceAtLeast(0L) else -1L
         val encodedName = encodeUrl(item.fileName).replace("+", "%20")
         val isInline = req.query["inline"] == "1"
         val dispositionType = if (isInline) "inline" else "attachment"
@@ -747,24 +756,47 @@ class HttpBridgeServer(
                 append("HTTP/1.1 200 OK\r\n")
             }
             append("Content-Type: ${item.mimeType}\r\n")
-            append("Content-Length: $contentLen\r\n")
-            append("Accept-Ranges: bytes\r\n")
+            if (contentLen >= 0L) {
+                append("Content-Length: $contentLen\r\n")
+                append("Accept-Ranges: bytes\r\n")
+            }
             append("Content-Disposition: $dispositionType; filename*=UTF-8''$encodedName\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
             append("Connection: close\r\n\r\n")
         }
         output.write(headers.toByteArray(Charsets.UTF_8))
 
-        RandomAccessFile(file, "r").use { raf ->
-            raf.seek(start)
-            val buf = ByteArray(64 * 1024)
-            var remaining = contentLen
-            while (remaining > 0L) {
-                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                val read = raf.read(buf, 0, toRead)
-                if (read <= 0) break
-                output.write(buf, 0, read)
-                remaining -= read
+        val buf = ByteArray(64 * 1024)
+        if (localFile != null) {
+            RandomAccessFile(localFile, "r").use { raf ->
+                raf.seek(start)
+                var remaining = contentLen
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val read = raf.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    remaining -= read
+                }
+            }
+        } else if (uri != null) {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                if (start > 0L) {
+                    var toSkip = start
+                    while (toSkip > 0L) {
+                        val skipped = stream.skip(toSkip)
+                        if (skipped <= 0L) break
+                        toSkip -= skipped
+                    }
+                }
+                var remaining = if (contentLen >= 0L) contentLen else Long.MAX_VALUE
+                while (remaining > 0L) {
+                    val toRead = minOf(buf.size.toLong(), remaining).toInt()
+                    val read = stream.read(buf, 0, toRead)
+                    if (read <= 0) break
+                    output.write(buf, 0, read)
+                    remaining -= read
+                }
             }
         }
         output.flush()

@@ -46,7 +46,10 @@ final class AppStore: ObservableObject {
 
         self.stateFileUrl = appSupport.appendingPathComponent("state.json")
         self.outboxDir = appSupport.appendingPathComponent("outbox", isDirectory: true)
-        try? fm.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+        // Clean up any legacy cached duplicates from earlier versions so zero junk remains on disk
+        if let legacyFiles = try? fm.contentsOfDirectory(at: outboxDir, includingPropertiesForKeys: nil) {
+            for f in legacyFiles { try? fm.removeItem(at: f) }
+        }
 
         let dl = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first!
             .appendingPathComponent("AirBridge", isDirectory: true)
@@ -339,21 +342,10 @@ final class AppStore: ObservableObject {
             return .failure(NSError(domain: "AirBridge", code: 2, userInfo: [NSLocalizedDescriptionKey: "暂不支持直接拖整个文件夹，请先压缩成 zip 或选中里面的文件"]))
         }
 
+        // Zero-copy! Reference the original file path directly in read-only mode — 0 extra disk usage!
         let itemId = UUID().uuidString
         let fileName = fileUrl.lastPathComponent
-        let safeFileName = fileName.replacingOccurrences(of: "/", with: "_")
-        let dest = outboxDir.appendingPathComponent("\(itemId)_\(safeFileName)")
-        do {
-            try FileManager.default.createDirectory(at: outboxDir, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: dest.path) {
-                try FileManager.default.removeItem(at: dest)
-            }
-            try FileManager.default.copyItem(at: fileUrl, to: dest)
-        } catch {
-            return .failure(error)
-        }
-
-        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+        let size = (try? FileManager.default.attributesOfItem(atPath: fileUrl.path)[.size] as? Int64) ?? 0
         let item = MacTransferItem(
             id: itemId,
             direction: .outgoing,
@@ -371,7 +363,7 @@ final class AppStore: ObservableObject {
             mimeType: Self.guessMime(fileName),
             sizeBytes: size,
             textContent: nil,
-            localPath: dest.path,
+            localPath: fileUrl.path,
             createdAt: Date(),
             downloadedByPeer: false
         )
@@ -441,6 +433,7 @@ final class AppStore: ObservableObject {
 
     func deleteTransfer(_ id: String) {
         DispatchQueue.main.async {
+            // Never delete user's original files; only remove legacy outbox copies if any exist
             if let item = self.transfers.first(where: { $0.id == id }),
                item.direction == .outgoing,
                let path = item.localPath,

@@ -1,6 +1,7 @@
 package com.airbridge.app.data
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.airbridge.app.model.AppSettings
@@ -84,6 +85,8 @@ class ContactRepository(private val context: Context) {
     private val lock = Any()
 
     init {
+        // Sweep any legacy cached outbox files from earlier versions so zero junk accumulates
+        runCatching { outboxDir.listFiles()?.forEach { it.delete() } }
         loadFromDisk()
     }
 
@@ -537,6 +540,9 @@ class ContactRepository(private val context: Context) {
 
     fun queueOutgoingUri(targetId: String, targetName: String, uri: Uri, isTrusted: Boolean): TransferItem? {
         val resolver = context.contentResolver
+        runCatching {
+            resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         var displayName = "shared_${System.currentTimeMillis()}"
         var size = -1L
 
@@ -548,26 +554,16 @@ class ContactRepository(private val context: Context) {
                 if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
             }
         }
+        if (size < 0L) {
+            size = runCatching {
+                resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+            }.getOrDefault(0L).coerceAtLeast(0L)
+        }
 
         val mimeType = resolver.getType(uri) ?: guessMimeFromName(displayName)
         val itemId = UUID.randomUUID().toString()
-        val safeFileName = displayName.replace(Regex("[/\\\\:*?\"<>|]"), "_")
-        val destFile = File(outboxDir, "${itemId}_$safeFileName")
 
-        resolver.openInputStream(uri)?.use { input ->
-            destFile.outputStream().use { output ->
-                val buf = ByteArray(64 * 1024)
-                var total = 0L
-                while (true) {
-                    val read = input.read(buf)
-                    if (read <= 0) break
-                    output.write(buf, 0, read)
-                    total += read
-                }
-                if (size <= 0L) size = total
-            }
-        } ?: return null
-
+        // Zero-copy! Stream directly from the original content:// URI without duplicating on storage.
         val item = TransferItem(
             id = itemId,
             direction = TransferDirection.OUTGOING,
@@ -577,8 +573,8 @@ class ContactRepository(private val context: Context) {
             isFromTrustedContact = isTrusted,
             fileName = displayName,
             mimeType = mimeType,
-            sizeBytes = destFile.length(),
-            localPath = destFile.absolutePath,
+            sizeBytes = size,
+            localPath = null,
             contentUri = uri.toString(),
             status = TransferStatus.READY_FOR_PEER
         )
