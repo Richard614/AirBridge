@@ -1,4 +1,4 @@
-name: Build AirBridge Android APK
+name: Build AirBridge (Android APK + macOS DMG)
 
 on:
   push:
@@ -36,7 +36,7 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           retention-days: 30
 
-      - name: Publish Direct APK to GitHub Releases
+      - name: Publish Android APK to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -46,5 +46,45 @@ jobs:
           else
             gh release create latest AirBridge-latest.apk \
               --title "AirBridge 灵犀隔空 最新版" \
-              --notes "安卓手机直接点击下方 AirBridge-latest.apk 下载安装即可，无需解压。"
+              --notes "直接下载对应平台安装包即可：\n- 安卓手机：AirBridge-latest.apk\n- macOS (Apple Silicon)：AirBridge-macOS.dmg（双击拖入 Applications 即可）"
+          fi
+
+  build-macos-dmg:
+    runs-on: macos-14
+    needs: build-apk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Native macOS App
+        run: |
+          chmod +x macos-app/build_mac_app.sh
+          ./macos-app/build_mac_app.sh
+
+      - name: Package macOS DMG Installer
+        run: |
+          STAGE="/tmp/airbridge_dmg_stage"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          cp -R "macos-app/build/灵犀隔空.app" "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          hdiutil create -volname "灵犀隔空 AirBridge" -srcfolder "$STAGE" -ov -format UDZO AirBridge-macOS.dmg
+
+      - name: Upload macOS DMG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirBridge-macOS-DMG
+          path: AirBridge-macOS.dmg
+          retention-days: 30
+
+      - name: Publish macOS DMG to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest AirBridge-macOS.dmg --clobber
+          else
+            gh release create latest AirBridge-macOS.dmg \
+              --title "AirBridge 灵犀隔空 最新版" \
+              --notes "直接下载对应平台安装包即可：\n- 安卓手机：AirBridge-latest.apk\n- macOS (Apple Silicon)：AirBridge-macOS.dmg（双击拖入 Applications 即可）"
           fi

@@ -40,6 +40,8 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
   <string>灵犀隔空</string>
   <key>CFBundleExecutable</key>
   <string>AirBridgeMac</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundleIdentifier</key>
   <string>com.airbridge.mac</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -67,59 +69,44 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
 </plist>
 EOF
 
-# Generate crisp macOS app icon (.icns) using sips + iconutil if available
-python3 - <<PY
-import struct, zlib
+# Generate valid AppIcon.icns directly (zero iconutil/sips dependency!)
+python3 - "$RES_DIR/AppIcon.icns" <<'PY'
+import struct, sys, zlib
 from pathlib import Path
 
-w, h = 512, 512
-rows = []
-for y in range(h):
-    row = bytearray([0])
-    for x in range(w):
-        # Rounded square mask
-        r = 112
-        dx = max(r - x, 0, x - (w - 1 - r))
-        dy = max(r - y, 0, y - (h - 1 - r))
-        if dx*dx + dy*dy > r*r:
-            row.extend((0, 0, 0, 0))
-            continue
-        cx, cy = x - 256, y - 266
-        d = (cx*cx + cy*cy) ** 0.5
-        if (135 <= d <= 165 and y <= 345) or (75 <= d <= 105 and y <= 325) or d <= 32:
-            row.extend((255, 255, 255, 255))
-        else:
-            t = (x + y) / (w + h)
-            R = int(10 + 27 * t)
-            G = int(132 - 33 * t)
-            B = int(255 - 20 * t)
-            row.extend((R, G, B, 255))
-    rows.append(bytes(row))
+def render_png(size: int) -> bytes:
+    rows = []
+    r_rad = int(size * 0.22)
+    cx0, cy0 = size * 0.5, size * 0.52
+    for y in range(size):
+        row = bytearray([0])
+        for x in range(size):
+            dx = max(r_rad - x, 0, x - (size - 1 - r_rad))
+            dy = max(r_rad - y, 0, y - (size - 1 - r_rad))
+            if dx*dx + dy*dy > r_rad*r_rad:
+                row.extend((0, 0, 0, 0))
+                continue
+            cx, cy = x - cx0, y - cy0
+            d = (cx*cx + cy*cy) ** 0.5
+            s = size / 512.0
+            if (135*s <= d <= 165*s and y <= 345*s) or (75*s <= d <= 105*s and y <= 325*s) or d <= 32*s:
+                row.extend((255, 255, 255, 255))
+            else:
+                t = (x + y) / (2.0 * size)
+                row.extend((int(10 + 27 * t), int(132 - 33 * t), int(255 - 20 * t), 255))
+        rows.append(bytes(row))
+    def chunk(ct, data):
+        c = ct + data
+        return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
 
-raw = b"".join(rows)
-def chunk(ct, data):
-    c = ct + data
-    return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
-ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
-png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-Path("/tmp/airbridge_icon_512.png").write_bytes(png)
+p256 = render_png(256)
+p512 = render_png(512)
+body = b"ic08" + struct.pack(">I", len(p256) + 8) + p256 + b"ic09" + struct.pack(">I", len(p512) + 8) + p512
+icns = b"icns" + struct.pack(">I", len(body) + 8) + body
+Path(sys.argv[1]).write_bytes(icns)
 PY
-
-ICONSET="/tmp/AirBridge.iconset"
-rm -rf "$ICONSET"
-mkdir -p "$ICONSET"
-sips -z 16 16     /tmp/airbridge_icon_512.png --out "$ICONSET/icon_16x16.png" >/dev/null
-sips -z 32 32     /tmp/airbridge_icon_512.png --out "$ICONSET/icon_16x16@2x.png" >/dev/null
-sips -z 32 32     /tmp/airbridge_icon_512.png --out "$ICONSET/icon_32x32.png" >/dev/null
-sips -z 64 64     /tmp/airbridge_icon_512.png --out "$ICONSET/icon_32x32@2x.png" >/dev/null
-sips -z 128 128   /tmp/airbridge_icon_512.png --out "$ICONSET/icon_128x128.png" >/dev/null
-sips -z 256 256   /tmp/airbridge_icon_512.png --out "$ICONSET/icon_128x128@2x.png" >/dev/null
-sips -z 256 256   /tmp/airbridge_icon_512.png --out "$ICONSET/icon_256x256.png" >/dev/null
-sips -z 512 512   /tmp/airbridge_icon_512.png --out "$ICONSET/icon_256x256@2x.png" >/dev/null
-cp /tmp/airbridge_icon_512.png "$ICONSET/icon_512x512.png"
-sips -z 1024 1024 /tmp/airbridge_icon_512.png --out "$ICONSET/icon_512x512@2x.png" >/dev/null
-iconutil -c icns "$ICONSET" -o "$RES_DIR/AppIcon.icns" && plutil -replace CFBundleIconFile -string AppIcon "$CONTENTS/Info.plist"
-rm -rf "$ICONSET" /tmp/airbridge_icon_512.png
 
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
 
