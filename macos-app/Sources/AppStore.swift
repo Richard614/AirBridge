@@ -1,0 +1,491 @@
+import Foundation
+import AppKit
+
+final class AppStore: ObservableObject {
+    static let shared = AppStore()
+
+    @Published var settings: MacAppSettings = .defaultSettings()
+    @Published var contacts: [MacTrustedContact] = []
+    @Published var nearbyPeers: [MacNearbyPeer] = []
+    @Published var transfers: [MacTransferItem] = []
+    @Published var stagedFileUrls: [URL] = []
+    @Published var stagedText: String = ""
+
+    @Published var isServerRunning: Bool = false
+    @Published var primaryIp: String? = nil
+    @Published var bonjourHost: String = ""
+    @Published var onlinePeerIds: Set<String> = []
+    @Published var statusBanner: String = "正在启动局域网隔空服务..."
+    @Published var postTransferPrompt: MacPostTransferPrompt? = nil
+
+    let downloadsDir: URL
+    let outboxDir: URL
+    private let stateFileUrl: URL
+    private let queue = DispatchQueue(label: "com.airbridge.mac.store", qos: .userInitiated)
+    private var guestSessionsByToken: [String: MacNearbyPeer] = [:]
+    private var sseCallbacks: [UUID: (String, String) -> Void] = [:]
+
+    var bestUrl: String {
+        if let ip = primaryIp {
+            return "http://\(ip):\(settings.port)"
+        }
+        return "http://127.0.0.1:\(settings.port)"
+    }
+
+    var bonjourUrl: String? {
+        guard !bonjourHost.isEmpty else { return nil }
+        return "http://\(bonjourHost):\(settings.port)"
+    }
+
+    private init() {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AirBridge", isDirectory: true)
+        try? fm.createDirectory(at: appSupport, withIntermediateDirectories: true)
+
+        self.stateFileUrl = appSupport.appendingPathComponent("state.json")
+        self.outboxDir = appSupport.appendingPathComponent("outbox", isDirectory: true)
+        try? fm.createDirectory(at: outboxDir, withIntermediateDirectories: true)
+
+        let dl = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AirBridge", isDirectory: true)
+        try? fm.createDirectory(at: dl, withIntermediateDirectories: true)
+        self.downloadsDir = dl
+
+        let rawHost = ProcessInfo.processInfo.hostName
+        self.bonjourHost = rawHost.hasSuffix(".local") ? rawHost : "\(rawHost).local"
+
+        loadFromDisk()
+    }
+
+    // MARK: - SSE Event Bus
+
+    func addSseListener(_ listener: @escaping (String, String) -> Void) -> UUID {
+        let id = UUID()
+        queue.sync { sseCallbacks[id] = listener }
+        return id
+    }
+
+    func removeSseListener(_ id: UUID) {
+        queue.sync { _ = sseCallbacks.removeValue(forKey: id) }
+    }
+
+    func emitSse(targetPeerId: String, jsonPayload: String) {
+        let listeners: [(String, String) -> Void] = queue.sync { Array(sseCallbacks.values) }
+        for fn in listeners {
+            fn(targetPeerId, jsonPayload)
+        }
+    }
+
+    func markOnline(_ peerId: String, online: Bool) {
+        DispatchQueue.main.async {
+            if online {
+                self.onlinePeerIds.insert(peerId)
+            } else {
+                self.onlinePeerIds.remove(peerId)
+            }
+        }
+    }
+
+    // MARK: - Peers & Contacts
+
+    func registerOrRefreshWebGuest(
+        existingToken: String?,
+        deviceName: String,
+        deviceModel: String,
+        remoteIp: String
+    ) -> (id: String, name: String, model: String, token: String, isTrusted: Bool, autoAccept: Bool) {
+        var result: (String, String, String, String, Bool, Bool)!
+        queue.sync {
+            if let tok = existingToken, let idx = contacts.firstIndex(where: { $0.token == tok }) {
+                var c = contacts[idx]
+                c.lastIp = remoteIp
+                c.lastSeenAt = Date()
+                let updated = c
+                DispatchQueue.main.async {
+                    if let i = self.contacts.firstIndex(where: { $0.id == updated.id }) {
+                        self.contacts[i] = updated
+                    }
+                    self.saveToDiskLocked()
+                }
+                upsertNearbyPeer(MacNearbyPeer(
+                    id: updated.id,
+                    name: updated.name,
+                    deviceModel: updated.deviceModel,
+                    ip: remoteIp,
+                    port: 0,
+                    kind: .webSession,
+                    token: updated.token,
+                    isTrustedContact: true,
+                    lastSeenAt: Date()
+                ))
+                result = (updated.id, updated.name, updated.deviceModel, updated.token, true, updated.autoAccept)
+                return
+            }
+
+            let cleanName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalName = cleanName.isEmpty ? "附近设备" : cleanName
+            let cleanModel = deviceModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let finalModel = cleanModel.isEmpty ? "iPhone / 手机" : cleanModel
+
+            if let tok = existingToken, var guest = guestSessionsByToken[tok] {
+                guest.name = finalName
+                guest.deviceModel = finalModel
+                guest.ip = remoteIp
+                guest.lastSeenAt = Date()
+                guestSessionsByToken[tok] = guest
+                upsertNearbyPeer(guest)
+                result = (guest.id, guest.name, guest.deviceModel, guest.token, false, true)
+                return
+            }
+
+            let newToken = Self.randomToken()
+            let guestId = "guest_\(UUID().uuidString.prefix(8))"
+            let guest = MacNearbyPeer(
+                id: guestId,
+                name: finalName,
+                deviceModel: finalModel,
+                ip: remoteIp,
+                port: 0,
+                kind: .webSession,
+                token: newToken,
+                isTrustedContact: false,
+                lastSeenAt: Date()
+            )
+            guestSessionsByToken[newToken] = guest
+            upsertNearbyPeer(guest)
+            result = (guest.id, guest.name, guest.deviceModel, guest.token, false, true)
+        }
+        return result
+    }
+
+    func resolveToken(_ token: String?) -> (id: String, name: String, model: String, token: String, ip: String?, isTrusted: Bool)? {
+        guard let tok = token, !tok.isEmpty else { return nil }
+        return queue.sync {
+            if let c = contacts.first(where: { $0.token == tok }) {
+                return (c.id, c.name, c.deviceModel, c.token, c.lastIp, true)
+            }
+            if let g = guestSessionsByToken[tok] {
+                return (g.id, g.name, g.deviceModel, g.token, g.ip, false)
+            }
+            return nil
+        }
+    }
+
+    func upsertNearbyPeer(_ peer: MacNearbyPeer) {
+        DispatchQueue.main.async {
+            let matchedContact = self.contacts.first {
+                $0.id == peer.id || $0.token == peer.token || ($0.lastIp == peer.ip && !$0.name.isEmpty)
+            }
+            var adjusted = peer
+            if let c = matchedContact {
+                adjusted.isTrustedContact = true
+                adjusted.name = c.name
+            }
+            if let idx = self.nearbyPeers.firstIndex(where: { $0.id == adjusted.id || ($0.ip == adjusted.ip && $0.kind == adjusted.kind) }) {
+                self.nearbyPeers[idx] = adjusted
+            } else {
+                self.nearbyPeers.insert(adjusted, at: 0)
+            }
+        }
+    }
+
+    func pruneStalePeers(olderThan seconds: TimeInterval = 45) {
+        let cutoff = Date().addingTimeInterval(-seconds)
+        DispatchQueue.main.async {
+            self.nearbyPeers.removeAll { peer in
+                peer.lastSeenAt < cutoff && !self.onlinePeerIds.contains(peer.id)
+            }
+        }
+    }
+
+    func promoteToContact(
+        peerId: String,
+        name: String,
+        deviceModel: String,
+        token: String?,
+        ip: String?,
+        port: Int?,
+        peerKind: MacPeerKind
+    ) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = cleanName.isEmpty ? "我的手机" : cleanName
+        let finalToken = (token?.isEmpty == false) ? token! : Self.randomToken()
+        let now = Date()
+
+        DispatchQueue.main.async {
+            if let idx = self.contacts.firstIndex(where: { $0.id == peerId || $0.token == finalToken }) {
+                self.contacts[idx].name = finalName
+                self.contacts[idx].lastIp = ip ?? self.contacts[idx].lastIp
+                self.contacts[idx].peerPort = port ?? self.contacts[idx].peerPort
+                self.contacts[idx].peerKind = peerKind
+                self.contacts[idx].lastSeenAt = now
+            } else {
+                let contact = MacTrustedContact(
+                    id: peerId.isEmpty ? UUID().uuidString : peerId,
+                    name: finalName,
+                    deviceModel: deviceModel,
+                    token: finalToken,
+                    lastIp: ip,
+                    peerPort: port,
+                    peerKind: peerKind,
+                    autoAccept: true,
+                    isDefaultTarget: self.contacts.isEmpty,
+                    createdAt: now,
+                    lastSeenAt: now
+                )
+                self.contacts.append(contact)
+            }
+
+            for i in self.transfers.indices {
+                if self.transfers[i].contactId == peerId || self.transfers[i].peerToken == finalToken {
+                    self.transfers[i].contactName = finalName
+                    self.transfers[i].isFromTrustedContact = true
+                }
+            }
+            for i in self.nearbyPeers.indices {
+                if self.nearbyPeers[i].id == peerId || self.nearbyPeers[i].token == finalToken {
+                    self.nearbyPeers[i].isTrustedContact = true
+                    self.nearbyPeers[i].name = finalName
+                }
+            }
+            self.postTransferPrompt = nil
+            self.saveToDiskLocked()
+
+            let payload = "{\"type\":\"promoted\",\"contactName\":\"\(Self.escapeJson(finalName))\",\"autoAccept\":true}"
+            self.emitSse(targetPeerId: peerId, jsonPayload: payload)
+        }
+    }
+
+    func removeContact(_ id: String) {
+        DispatchQueue.main.async {
+            self.contacts.removeAll { $0.id == id }
+            for i in self.nearbyPeers.indices where self.nearbyPeers[i].id == id {
+                self.nearbyPeers[i].isTrustedContact = false
+            }
+            self.saveToDiskLocked()
+        }
+    }
+
+    func offerAddContactIfNeeded(
+        peerId: String,
+        peerName: String,
+        deviceModel: String,
+        token: String,
+        ip: String?,
+        port: Int?,
+        peerKind: MacPeerKind
+    ) {
+        DispatchQueue.main.async {
+            let exists = self.contacts.contains {
+                $0.id == peerId || $0.token == token || (ip != nil && $0.lastIp == ip && $0.name == peerName)
+            }
+            if !exists {
+                self.postTransferPrompt = MacPostTransferPrompt(
+                    id: UUID().uuidString,
+                    peerId: peerId,
+                    peerName: peerName,
+                    deviceModel: deviceModel,
+                    token: token,
+                    ip: ip,
+                    port: port,
+                    peerKind: peerKind
+                )
+            }
+        }
+    }
+
+    // MARK: - Transfers
+
+    func recordTransfer(_ item: MacTransferItem) {
+        DispatchQueue.main.async {
+            self.transfers.insert(item, at: 0)
+            if self.transfers.count > 200 {
+                self.transfers = Array(self.transfers.prefix(200))
+            }
+            self.saveToDiskLocked()
+        }
+        if item.direction == .outgoing {
+            let json = Self.transferToJsonString(item)
+            emitSse(targetPeerId: item.contactId, jsonPayload: "{\"type\":\"new_item\",\"item\":\(json)}")
+        }
+    }
+
+    func queueOutgoingFile(to targetId: String, targetName: String, isTrusted: Bool, fileUrl: URL) -> MacTransferItem? {
+        let itemId = UUID().uuidString
+        let fileName = fileUrl.lastPathComponent
+        let dest = outboxDir.appendingPathComponent("\(itemId)_\(fileName)")
+        do {
+            try FileManager.default.copyItem(at: fileUrl, to: dest)
+        } catch {
+            return nil
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? 0
+        let item = MacTransferItem(
+            id: itemId,
+            direction: .outgoing,
+            kind: .file,
+            contactId: targetId,
+            contactName: targetName,
+            peerModel: "Mobile",
+            peerIp: nil,
+            peerPort: nil,
+            peerKind: .webSession,
+            peerToken: nil,
+            isFromTrustedContact: isTrusted,
+            fileName: fileName,
+            mimeType: Self.guessMime(fileName),
+            sizeBytes: size,
+            textContent: nil,
+            localPath: dest.path,
+            createdAt: Date(),
+            downloadedByPeer: false
+        )
+        recordTransfer(item)
+        return item
+    }
+
+    func queueOutgoingText(to targetId: String, targetName: String, isTrusted: Bool, text: String) -> MacTransferItem {
+        let item = MacTransferItem(
+            id: UUID().uuidString,
+            direction: .outgoing,
+            kind: .text,
+            contactId: targetId,
+            contactName: targetName,
+            peerModel: "Mobile",
+            peerIp: nil,
+            peerPort: nil,
+            peerKind: .webSession,
+            peerToken: nil,
+            isFromTrustedContact: isTrusted,
+            fileName: "文本消息",
+            mimeType: "text/plain",
+            sizeBytes: Int64(text.utf8.count),
+            textContent: text,
+            localPath: nil,
+            createdAt: Date(),
+            downloadedByPeer: false
+        )
+        recordTransfer(item)
+        return item
+    }
+
+    func markDownloaded(itemId: String, peerId: String) {
+        DispatchQueue.main.async {
+            if let idx = self.transfers.firstIndex(where: { $0.id == itemId && $0.contactId == peerId }) {
+                self.transfers[idx].downloadedByPeer = true
+                self.saveToDiskLocked()
+            }
+        }
+    }
+
+    func deleteTransfer(_ id: String) {
+        DispatchQueue.main.async {
+            if let item = self.transfers.first(where: { $0.id == id }),
+               item.direction == .outgoing,
+               let path = item.localPath {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+            self.transfers.removeAll { $0.id == id }
+            self.saveToDiskLocked()
+        }
+    }
+
+    func itemsForPeer(_ peerId: String) -> [MacTransferItem] {
+        if Thread.isMainThread {
+            return transfers.filter { $0.contactId == peerId }
+        }
+        return DispatchQueue.main.sync {
+            self.transfers.filter { $0.contactId == peerId }
+        }
+    }
+
+    func transferById(_ id: String) -> MacTransferItem? {
+        if Thread.isMainThread {
+            return transfers.first { $0.id == id }
+        }
+        return DispatchQueue.main.sync {
+            self.transfers.first { $0.id == id }
+        }
+    }
+
+    // MARK: - Persistence
+
+    func saveSettings(_ updated: MacAppSettings) {
+        DispatchQueue.main.async {
+            self.settings = updated
+            self.saveToDiskLocked()
+        }
+    }
+
+    private func saveToDiskLocked() {
+        let state = PersistedMacState(settings: settings, contacts: contacts, transfers: transfers)
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: stateFileUrl, options: .atomic)
+        }
+    }
+
+    private func loadFromDisk() {
+        guard let data = try? Data(contentsOf: stateFileUrl),
+              let state = try? JSONDecoder().decode(PersistedMacState.self, from: data) else {
+            return
+        }
+        self.settings = state.settings
+        self.contacts = state.contacts
+        self.transfers = state.transfers
+    }
+
+    // MARK: - Helpers
+
+    static func randomToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 24)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    static func guessMime(_ name: String) -> String {
+        switch (name as NSString).pathExtension.lowercased() {
+        case "jpg", "jpeg": return "image/jpeg"
+        case "png": return "image/png"
+        case "heic": return "image/heic"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "pdf": return "application/pdf"
+        case "zip": return "application/zip"
+        case "txt": return "text/plain"
+        default: return "application/octet-stream"
+        }
+    }
+
+    static func formatBytes(_ bytes: Int64) -> String {
+        if bytes < 1024 { return "\(bytes) B" }
+        let kb = Double(bytes) / 1024.0
+        if kb < 1024 { return String(format: "%.1f KB", kb) }
+        let mb = kb / 1024.0
+        if mb < 1024 { return String(format: "%.1f MB", mb) }
+        return String(format: "%.2f GB", mb / 1024.0)
+    }
+
+    static func escapeJson(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\t", with: "\\t")
+    }
+
+    static func transferToJsonString(_ t: MacTransferItem) -> String {
+        let dir = t.direction == .incoming ? "INCOMING" : "OUTGOING"
+        let kind = t.kind == .file ? "FILE" : "TEXT"
+        let textField = t.textContent.map { "\"\(escapeJson($0))\"" } ?? "null"
+        let ms = Int64(t.createdAt.timeIntervalSince1970 * 1000)
+        return """
+        {"id":"\(escapeJson(t.id))","direction":"\(dir)","kind":"\(kind)","contactId":"\(escapeJson(t.contactId))","contactName":"\(escapeJson(t.contactName))","fileName":"\(escapeJson(t.fileName))","mimeType":"\(escapeJson(t.mimeType))","sizeBytes":\(t.sizeBytes),"textContent":\(textField),"status":"COMPLETED","createdAt":\(ms),"downloadedByPeer":\(t.downloadedByPeer ? "true" : "false")}
+        """
+    }
+}

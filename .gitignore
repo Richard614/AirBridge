@@ -18,3 +18,6 @@ local.properties
 .preview_data/
 __pycache__/
 *.pyc
+
+# Compiled macOS app bundle (rebuildable via macos-app/build_mac_app.sh)
+macos-app/build/

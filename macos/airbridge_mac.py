@@ -16,6 +16,7 @@ import argparse
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import threading
@@ -23,6 +24,8 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+URL_PATTERN = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 UDP_DISCOVERY_PORT = 45876
 DEFAULT_HTTP_PORT = 8766
@@ -75,7 +78,7 @@ def unique_path(directory: Path, filename: str) -> Path:
     return candidate
 
 
-def make_handler(save_dir: Path):
+def make_handler(save_dir: Path, auto_open_url: bool = True):
     class MacReceiveHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -150,8 +153,15 @@ def make_handler(save_dir: Path):
                 if text and platform.system() == "Darwin":
                     p = subprocess.Popen(["pbcopy"], stdin=subprocess.PIPE)
                     p.communicate(text.encode("utf-8"))
-                print(f"💬 已接收来自 [{sender}] 的文字（已写入剪贴板）: {text}")
-                notify_macos("灵犀隔空 · 已复制文字", f"{sender}: {text[:60]}")
+                url_match = URL_PATTERN.search(text) if text else None
+                if url_match and auto_open_url and platform.system() == "Darwin":
+                    url = url_match.group(0).rstrip(".,);!？。，）")
+                    subprocess.Popen(["open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    print(f"🌐 已接收来自 [{sender}] 的网页并自动在 Mac 打开: {url}")
+                    notify_macos("灵犀隔空 · 已自动打开网页", f"{sender}: {url[:70]}")
+                else:
+                    print(f"💬 已接收来自 [{sender}] 的文字（已写入剪贴板）: {text}")
+                    notify_macos("灵犀隔空 · 已复制文字", f"{sender}: {text[:60]}")
                 self._send_json(200, {"ok": True})
                 return
 
@@ -214,6 +224,7 @@ def main():
     parser = argparse.ArgumentParser(description="灵犀隔空 macOS 自动发现接收端")
     parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
     parser.add_argument("--name", default=get_mac_friendly_name())
+    parser.add_argument("--no-auto-open", action="store_true", help="收到网页链接时只写入剪贴板，不自动在浏览器打开")
     args = parser.parse_args()
 
     SAVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -234,7 +245,7 @@ def main():
     udp_thread = threading.Thread(target=start_udp_announcer, args=(args.name, args.port, stop_event), daemon=True)
     udp_thread.start()
 
-    httpd = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(SAVE_DIR))
+    httpd = ThreadingHTTPServer(("0.0.0.0", args.port), make_handler(SAVE_DIR, auto_open_url=not args.no_auto_open))
     ip = get_lan_ip()
     print("=" * 60)
     print(f"🍏 灵犀隔空 macOS 接收端已上线：{args.name}")

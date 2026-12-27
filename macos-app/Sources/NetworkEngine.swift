@@ -1,0 +1,1013 @@
+import Foundation
+import AppKit
+import Darwin
+
+final class NetworkEngine: NSObject {
+    static let shared = NetworkEngine()
+
+    private let store = AppStore.shared
+    private let httpQueue = DispatchQueue(label: "com.airbridge.mac.http", attributes: .concurrent)
+    private let udpQueue = DispatchQueue(label: "com.airbridge.mac.udp", qos: .utility)
+
+    private var serverFd: Int32 = -1
+    private var udpFd: Int32 = -1
+    private var running = false
+    private var bonjourService: NetService?
+    private var ipTimer: DispatchSourceTimer?
+
+    private static let udpPort: UInt16 = 45876
+
+    func start() {
+        stop()
+        running = true
+        refreshIp()
+
+        let port = UInt16(store.settings.port)
+        startHttpServer(port: port)
+        startUdpDiscovery(httpPort: Int(port))
+        startBonjour(port: Int32(port))
+        startIpWatcher()
+    }
+
+    func stop() {
+        running = false
+        ipTimer?.cancel()
+        ipTimer = nil
+
+        bonjourService?.stop()
+        bonjourService = nil
+
+        if serverFd >= 0 {
+            Darwin.shutdown(serverFd, SHUT_RDWR)
+            Darwin.close(serverFd)
+            serverFd = -1
+        }
+        if udpFd >= 0 {
+            Darwin.close(udpFd)
+            udpFd = -1
+        }
+        DispatchQueue.main.async {
+            self.store.isServerRunning = false
+            self.store.statusBanner = "服务已暂停"
+        }
+    }
+
+    func refreshIp() {
+        let ip = Self.detectPrimaryLanIp()
+        DispatchQueue.main.async {
+            self.store.primaryIp = ip
+            if self.running {
+                if let ip = ip {
+                    self.store.statusBanner = "在线 · http://\(ip):\(self.store.settings.port)"
+                } else {
+                    self.store.statusBanner = "未检测到局域网 IP，请检查 Wi-Fi / 有线网络"
+                }
+            }
+        }
+    }
+
+    func broadcastNow() {
+        udpQueue.async {
+            self.sendUdpAnnouncement(to: "255.255.255.255")
+            if let ip = Self.detectPrimaryLanIp() {
+                let parts = ip.split(separator: ".")
+                if parts.count == 4 {
+                    self.sendUdpAnnouncement(to: "\(parts[0]).\(parts[1]).\(parts[2]).255")
+                }
+            }
+        }
+    }
+
+    // MARK: - Bonjour
+
+    private func startBonjour(port: Int32) {
+        DispatchQueue.main.async {
+            let svc = NetService(domain: "local.", type: "_airbridge._tcp.", name: self.store.settings.deviceName, port: port)
+            svc.publish()
+            self.bonjourService = svc
+        }
+    }
+
+    private func startIpWatcher() {
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 4, repeating: 5)
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.running else { return }
+            self.refreshIp()
+            self.store.pruneStalePeers()
+        }
+        timer.resume()
+        ipTimer = timer
+    }
+
+    // MARK: - UDP Discovery (Port 45876)
+
+    private func startUdpDiscovery(httpPort: Int) {
+        udpQueue.async { [weak self] in
+            guard let self = self else { return }
+            let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            guard fd >= 0 else { return }
+            self.udpFd = fd
+
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var tv = timeval(tv_sec: 1, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = Self.udpPort.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+            let bindOk = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bindOk != 0 {
+                // Fallback to ephemeral port if 45876 already taken
+                addr.sin_port = 0
+                _ = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+
+            var lastBroadcast = Date.distantPast
+            var buf = [UInt8](repeating: 0, count: 2048)
+
+            while self.running && self.udpFd >= 0 {
+                if Date().timeIntervalSince(lastBroadcast) >= 4.0 {
+                    self.sendUdpAnnouncement(to: "255.255.255.255")
+                    if let ip = Self.detectPrimaryLanIp() {
+                        let parts = ip.split(separator: ".")
+                        if parts.count == 4 {
+                            self.sendUdpAnnouncement(to: "\(parts[0]).\(parts[1]).\(parts[2]).255")
+                        }
+                    }
+                    lastBroadcast = Date()
+                }
+
+                var srcAddr = sockaddr_in()
+                var srcLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &srcAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.recvfrom(fd, &buf, buf.count, 0, $0, &srcLen)
+                    }
+                }
+                if n > 0 {
+                    let data = Data(bytes: buf, count: n)
+                    var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    var inAddr = srcAddr.sin_addr
+                    inet_ntop(AF_INET, &inAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                    let senderIp = String(cString: ipBuf)
+                    self.handleUdpMessage(data, senderIp: senderIp)
+                }
+            }
+        }
+    }
+
+    private func sendUdpAnnouncement(to targetIp: String) {
+        let fd = udpFd
+        guard fd >= 0 else { return }
+        let name = store.settings.deviceName
+        let port = store.settings.port
+        let agentId = "mac_\(ProcessInfo.processInfo.hostName.replacingOccurrences(of: ".local", with: ""))"
+        let json = """
+        {"type":"airbridge_agent","id":"\(AppStore.escapeJson(agentId))","name":"\(AppStore.escapeJson(name))","model":"macOS · 灵犀接收端","port":\(port)}
+        """
+        let bytes = Array(json.utf8)
+
+        var dest = sockaddr_in()
+        dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dest.sin_family = sa_family_t(AF_INET)
+        dest.sin_port = Self.udpPort.bigEndian
+        inet_pton(AF_INET, targetIp, &dest.sin_addr)
+
+        _ = bytes.withUnsafeBytes { ptr in
+            withUnsafePointer(to: &dest) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.sendto(fd, ptr.baseAddress, bytes.count, 0, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    private func handleUdpMessage(_ data: Data, senderIp: String) {
+        if let myIp = Self.detectPrimaryLanIp(), senderIp == myIp { return }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = obj["type"] as? String else { return }
+
+        if type == "airbridge_hello" {
+            // Reply immediately unicast so Android discovers this Mac in <50ms!
+            sendUdpAnnouncement(to: senderIp)
+
+            let name = (obj["name"] as? String) ?? "安卓设备"
+            let port = (obj["port"] as? Int) ?? 8765
+            let peerId = "android_\(senderIp)"
+            store.upsertNearbyPeer(MacNearbyPeer(
+                id: peerId,
+                name: name,
+                deviceModel: "Android · 灵犀隔空",
+                ip: senderIp,
+                port: port,
+                kind: .androidApp,
+                token: peerId,
+                isTrustedContact: false,
+                lastSeenAt: Date()
+            ))
+        }
+    }
+
+    // MARK: - HTTP/1.1 + SSE Server (Port 8766)
+
+    private func startHttpServer(port: UInt16) {
+        httpQueue.async { [weak self] in
+            guard let self = self else { return }
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+            guard fd >= 0 else { return }
+            self.serverFd = fd
+
+            var yes: Int32 = 1
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = port.bigEndian
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            guard bound == 0, Darwin.listen(fd, 64) == 0 else {
+                Darwin.close(fd)
+                self.serverFd = -1
+                DispatchQueue.main.async {
+                    self.store.isServerRunning = false
+                    self.store.statusBanner = "端口 \(port) 被占用，请在设置中更换端口"
+                }
+                return
+            }
+
+            DispatchQueue.main.async {
+                self.store.isServerRunning = true
+                self.refreshIp()
+            }
+
+            while self.running && self.serverFd >= 0 {
+                var clientAddr = sockaddr_in()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFd = withUnsafeMutablePointer(to: &clientAddr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.accept(fd, $0, &clientLen)
+                    }
+                }
+                if clientFd < 0 { continue }
+
+                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var inAddr = clientAddr.sin_addr
+                inet_ntop(AF_INET, &inAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
+                let remoteIp = String(cString: ipBuf)
+
+                self.httpQueue.async {
+                    self.handleHttpClient(clientFd, remoteIp: remoteIp)
+                }
+            }
+        }
+    }
+
+    private struct ParsedRequest {
+        let method: String
+        let path: String
+        let query: [String: String]
+        let headers: [String: String]
+        let initialBody: Data
+
+        var contentLength: Int64 { Int64(headers["content-length"] ?? "-1") ?? -1 }
+        var isChunked: Bool { (headers["transfer-encoding"] ?? "").lowercased().contains("chunked") }
+        var contentType: String { headers["content-type"] ?? "application/octet-stream" }
+
+        func extractToken() -> String? {
+            if let t = headers["x-contact-token"], !t.isEmpty { return t }
+            if let t = query["token"], !t.isEmpty { return t }
+            if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
+                return String(auth.dropFirst(7)).trimmingCharacters(in: .whitespaces)
+            }
+            if let cookie = headers["cookie"] {
+                for part in cookie.split(separator: ";") {
+                    let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 && kv[0] == "ab_token" {
+                        return String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                    }
+                }
+            }
+            return nil
+        }
+    }
+
+    private func handleHttpClient(_ fd: Int32, remoteIp: String) {
+        var noSigPipe: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        defer { Darwin.close(fd) }
+
+        guard let req = readHttpHeader(fd) else { return }
+
+        if req.method == "OPTIONS" {
+            sendResponse(fd, status: 204, reason: "No Content", contentType: "text/plain", body: Data())
+            return
+        }
+
+        switch (req.method, req.path) {
+        case ("GET", "/"), ("GET", "/index.html"), ("GET", "/pair"):
+            sendResponse(fd, status: 200, reason: "OK", contentType: "text/html; charset=utf-8", body: Data(WebClientHtml.html.utf8))
+
+        case ("GET", "/manifest.webmanifest"):
+            let manifest = """
+            {"name":"灵犀隔空 · \(AppStore.escapeJson(store.settings.deviceName))","short_name":"灵犀隔空","start_url":"/","display":"standalone","background_color":"#0B1120","theme_color":"#0A84FF","icons":[{"src":"/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
+            """
+            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(manifest.utf8))
+
+        case ("GET", "/apple-touch-icon.png"):
+            sendResponse(fd, status: 200, reason: "OK", contentType: "image/png", body: Self.makeTouchIconPng())
+
+        case ("GET", "/ping"), ("GET", "/api/ping"):
+            let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"url\":\"\(AppStore.escapeJson(store.bestUrl))\"}"
+            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(json.utf8))
+
+        // Direct Android v1.1 -> Mac endpoints (zero-QR!)
+        case ("POST", "/receive/file"):
+            handleDirectAndroidFile(fd, req: req, remoteIp: remoteIp)
+
+        case ("POST", "/receive/text"):
+            handleDirectAndroidText(fd, req: req, remoteIp: remoteIp)
+
+        // Zero-QR Web Hub endpoints (for iPhone & Android browsers!)
+        case ("POST", "/api/guest/hello"):
+            handleGuestHello(fd, req: req, remoteIp: remoteIp)
+
+        case ("GET", "/api/status"):
+            handleWebStatus(fd, req: req)
+
+        case ("GET", "/api/events"):
+            handleSse(fd, req: req)
+
+        case ("POST", "/api/upload"), ("POST", "/api/quick-upload"):
+            handleWebUpload(fd, req: req, remoteIp: remoteIp)
+
+        case ("POST", "/api/text"):
+            handleWebText(fd, req: req, remoteIp: remoteIp)
+
+        case ("GET", let p) where p.hasPrefix("/api/download/"):
+            let itemId = String(p.dropFirst("/api/download/".count))
+            handleWebDownload(fd, req: req, itemId: itemId)
+
+        case ("POST", let p) where p.hasPrefix("/api/items/") && p.hasSuffix("/ack"):
+            let start = p.index(p.startIndex, offsetBy: "/api/items/".count)
+            let end = p.index(p.endIndex, offsetBy: -"/ack".count)
+            let itemId = String(p[start..<end])
+            if let peer = store.resolveToken(req.extractToken()) {
+                store.markDownloaded(itemId: itemId, peerId: peer.id)
+                if !peer.isTrusted {
+                    store.offerAddContactIfNeeded(
+                        peerId: peer.id, peerName: peer.name, deviceModel: peer.model,
+                        token: peer.token, ip: peer.ip ?? remoteIp, port: nil, peerKind: .webSession
+                    )
+                }
+                sendJson(fd, 200, "{\"ok\":true}")
+            } else {
+                sendJson(fd, 401, "{\"ok\":false,\"error\":\"会话失效\"}")
+            }
+
+        default:
+            sendJson(fd, 404, "{\"ok\":false,\"error\":\"Not Found\"}")
+        }
+    }
+
+    // MARK: - Direct Android -> Mac Handlers
+
+    private func handleDirectAndroidFile(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
+        let sender = (req.headers["x-sender-name"]?.removingPercentEncoding) ?? "安卓手机"
+        let rawName = (req.headers["x-file-name"]?.removingPercentEncoding) ?? "android_\(Int(Date().timeIntervalSince1970)).bin"
+        let dest = uniqueFileUrl(in: store.downloadsDir, fileName: rawName)
+        let bytes = streamRequestBodyToFile(fd, req: req, dest: dest)
+
+        guard bytes > 0 else {
+            try? FileManager.default.removeItem(at: dest)
+            sendJson(fd, 400, "{\"ok\":false,\"error\":\"空文件\"}")
+            return
+        }
+
+        let peerId = "android_\(remoteIp)"
+        let existingContact = store.contacts.first { $0.id == peerId || $0.lastIp == remoteIp }
+        let item = MacTransferItem(
+            id: UUID().uuidString,
+            direction: .incoming,
+            kind: .file,
+            contactId: existingContact?.id ?? peerId,
+            contactName: existingContact?.name ?? sender,
+            peerModel: "Android · 灵犀隔空",
+            peerIp: remoteIp,
+            peerPort: 8765,
+            peerKind: .androidApp,
+            peerToken: existingContact?.token ?? peerId,
+            isFromTrustedContact: existingContact != nil,
+            fileName: dest.lastPathComponent,
+            mimeType: AppStore.guessMime(dest.lastPathComponent),
+            sizeBytes: bytes,
+            textContent: nil,
+            localPath: dest.path,
+            createdAt: Date(),
+            downloadedByPeer: true
+        )
+        store.recordTransfer(item)
+        if existingContact == nil {
+            store.offerAddContactIfNeeded(
+                peerId: peerId, peerName: sender, deviceModel: "Android · 灵犀隔空",
+                token: peerId, ip: remoteIp, port: 8765, peerKind: .androidApp
+            )
+        }
+        notifyUser(title: "灵犀隔空 · 收到文件", body: "\(item.contactName): \(dest.lastPathComponent)（已存入 下载/AirBridge）")
+        sendJson(fd, 200, "{\"ok\":true,\"fileName\":\"\(AppStore.escapeJson(dest.lastPathComponent))\"}")
+    }
+
+    private func handleDirectAndroidText(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
+        let data = readRequestBodyData(fd, req: req, maxBytes: 2 * 1024 * 1024)
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let text = ((obj["text"] as? String) ?? String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = (obj["senderName"] as? String) ?? (req.headers["x-sender-name"]?.removingPercentEncoding) ?? "安卓手机"
+
+        guard !text.isEmpty else {
+            sendJson(fd, 400, "{\"ok\":false,\"error\":\"文本为空\"}")
+            return
+        }
+
+        handleIncomingTextSideEffects(text: text, sender: sender)
+
+        let peerId = "android_\(remoteIp)"
+        let existingContact = store.contacts.first { $0.id == peerId || $0.lastIp == remoteIp }
+        let item = MacTransferItem(
+            id: UUID().uuidString,
+            direction: .incoming,
+            kind: .text,
+            contactId: existingContact?.id ?? peerId,
+            contactName: existingContact?.name ?? sender,
+            peerModel: "Android · 灵犀隔空",
+            peerIp: remoteIp,
+            peerPort: 8765,
+            peerKind: .androidApp,
+            peerToken: existingContact?.token ?? peerId,
+            isFromTrustedContact: existingContact != nil,
+            fileName: "文本消息",
+            mimeType: "text/plain",
+            sizeBytes: Int64(text.utf8.count),
+            textContent: text,
+            localPath: nil,
+            createdAt: Date(),
+            downloadedByPeer: true
+        )
+        store.recordTransfer(item)
+        if existingContact == nil {
+            store.offerAddContactIfNeeded(
+                peerId: peerId, peerName: sender, deviceModel: "Android · 灵犀隔空",
+                token: peerId, ip: remoteIp, port: 8765, peerKind: .androidApp
+            )
+        }
+        sendJson(fd, 200, "{\"ok\":true}")
+    }
+
+    // MARK: - Zero-QR Web Hub Handlers (iPhone / Android Browser -> Mac)
+
+    private func handleGuestHello(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
+        let data = readRequestBodyData(fd, req: req, maxBytes: 64 * 1024)
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let deviceName = (obj["deviceName"] as? String) ?? "我的手机"
+        let deviceModel = (obj["deviceModel"] as? String) ?? "iPhone · Safari"
+
+        let peer = store.registerOrRefreshWebGuest(
+            existingToken: req.extractToken(),
+            deviceName: deviceName,
+            deviceModel: deviceModel,
+            remoteIp: remoteIp
+        )
+        let encodedTok = peer.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? peer.token
+        let shortcutUrl = "\(store.bestUrl)/api/quick-upload?token=\(encodedTok)"
+        let resp = """
+        {"ok":true,"token":"\(AppStore.escapeJson(peer.token))","contactId":"\(AppStore.escapeJson(peer.id))","contactName":"\(AppStore.escapeJson(peer.name))","isTrusted":\(peer.isTrusted ? "true" : "false"),"autoAccept":\(peer.autoAccept ? "true" : "false"),"macName":"\(AppStore.escapeJson(store.settings.deviceName))","shortcutUploadUrl":"\(AppStore.escapeJson(shortcutUrl))"}
+        """
+        let cookie = "ab_token=\(encodedTok); Path=/; Max-Age=315360000; SameSite=Lax"
+        sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(resp.utf8), extraHeaders: ["Set-Cookie": cookie])
+    }
+
+    private func handleWebStatus(_ fd: Int32, req: ParsedRequest) {
+        guard let peer = store.resolveToken(req.extractToken()) else {
+            sendJson(fd, 401, "{\"ok\":false,\"error\":\"会话失效\"}")
+            return
+        }
+        let items = store.itemsForPeer(peer.id).prefix(50)
+        let itemsJson = items.map { AppStore.transferToJsonString($0) }.joined(separator: ",")
+        let encodedTok = peer.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? peer.token
+        let shortcutUrl = "\(store.bestUrl)/api/quick-upload?token=\(encodedTok)"
+        let resp = """
+        {"ok":true,"macName":"\(AppStore.escapeJson(store.settings.deviceName))","contact":{"id":"\(AppStore.escapeJson(peer.id))","name":"\(AppStore.escapeJson(peer.name))","isTrusted":\(peer.isTrusted ? "true" : "false"),"autoAccept":true,"shortcutUploadUrl":"\(AppStore.escapeJson(shortcutUrl))"},"items":[\(itemsJson)]}
+        """
+        sendJson(fd, 200, resp)
+    }
+
+    private func handleSse(_ fd: Int32, req: ParsedRequest) {
+        guard let peer = store.resolveToken(req.extractToken()) else {
+            sendJson(fd, 401, "{\"ok\":false,\"error\":\"会话失效\"}")
+            return
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+        guard sendAll(fd, Data(head.utf8)) else { return }
+
+        let hello = "data: {\"type\":\"connected\",\"contactId\":\"\(AppStore.escapeJson(peer.id))\",\"isTrusted\":\(peer.isTrusted ? "true" : "false")}\n\n"
+        guard sendAll(fd, Data(hello.utf8)) else { return }
+
+        store.markOnline(peer.id, online: true)
+        let writeLock = NSLock()
+        var closed = false
+
+        let listenerId = store.addSseListener { targetId, payload in
+            guard targetId == "*" || targetId == peer.id else { return }
+            writeLock.lock()
+            if !closed {
+                if !self.sendAll(fd, Data("data: \(payload)\n\n".utf8)) {
+                    closed = true
+                }
+            }
+            writeLock.unlock()
+        }
+
+        defer {
+            store.removeSseListener(listenerId)
+            store.markOnline(peer.id, online: false)
+        }
+
+        while running && !closed {
+            Thread.sleep(forTimeInterval: 15.0)
+            writeLock.lock()
+            if !closed {
+                if !sendAll(fd, Data(": ping\n\n".utf8)) {
+                    closed = true
+                }
+            }
+            writeLock.unlock()
+        }
+    }
+
+    private func handleWebUpload(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
+        guard let peer = store.resolveToken(req.extractToken()) else {
+            sendJson(fd, 401, "{\"ok\":false,\"error\":\"请刷新页面重新连接\"}")
+            return
+        }
+        let rawName = (req.headers["x-file-name"]?.removingPercentEncoding)
+            ?? req.query["name"]
+            ?? "phone_\(Int(Date().timeIntervalSince1970)).bin"
+        let dest = uniqueFileUrl(in: store.downloadsDir, fileName: rawName)
+        let bytes = streamRequestBodyToFile(fd, req: req, dest: dest)
+        guard bytes > 0 else {
+            try? FileManager.default.removeItem(at: dest)
+            sendJson(fd, 400, "{\"ok\":false,\"error\":\"空文件\"}")
+            return
+        }
+
+        let item = MacTransferItem(
+            id: UUID().uuidString,
+            direction: .incoming,
+            kind: .file,
+            contactId: peer.id,
+            contactName: peer.name,
+            peerModel: peer.model,
+            peerIp: peer.ip ?? remoteIp,
+            peerPort: nil,
+            peerKind: .webSession,
+            peerToken: peer.token,
+            isFromTrustedContact: peer.isTrusted,
+            fileName: dest.lastPathComponent,
+            mimeType: req.headers["x-mime-type"] ?? AppStore.guessMime(dest.lastPathComponent),
+            sizeBytes: bytes,
+            textContent: nil,
+            localPath: dest.path,
+            createdAt: Date(),
+            downloadedByPeer: true
+        )
+        store.recordTransfer(item)
+        if !peer.isTrusted {
+            store.offerAddContactIfNeeded(
+                peerId: peer.id, peerName: peer.name, deviceModel: peer.model,
+                token: peer.token, ip: peer.ip ?? remoteIp, port: nil, peerKind: .webSession
+            )
+        }
+        notifyUser(title: "灵犀隔空 · 收到文件", body: "\(peer.name): \(dest.lastPathComponent)（已存入 下载/AirBridge）")
+        sendJson(fd, 200, "{\"ok\":true,\"item\":\(AppStore.transferToJsonString(item))}")
+    }
+
+    private func handleWebText(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
+        guard let peer = store.resolveToken(req.extractToken()) else {
+            sendJson(fd, 401, "{\"ok\":false,\"error\":\"请刷新页面重新连接\"}")
+            return
+        }
+        let data = readRequestBodyData(fd, req: req, maxBytes: 2 * 1024 * 1024)
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let text = ((obj["text"] as? String) ?? String(data: data, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            sendJson(fd, 400, "{\"ok\":false,\"error\":\"文本为空\"}")
+            return
+        }
+
+        handleIncomingTextSideEffects(text: text, sender: peer.name)
+
+        let item = MacTransferItem(
+            id: UUID().uuidString,
+            direction: .incoming,
+            kind: .text,
+            contactId: peer.id,
+            contactName: peer.name,
+            peerModel: peer.model,
+            peerIp: peer.ip ?? remoteIp,
+            peerPort: nil,
+            peerKind: .webSession,
+            peerToken: peer.token,
+            isFromTrustedContact: peer.isTrusted,
+            fileName: "文本消息",
+            mimeType: "text/plain",
+            sizeBytes: Int64(text.utf8.count),
+            textContent: text,
+            localPath: nil,
+            createdAt: Date(),
+            downloadedByPeer: true
+        )
+        store.recordTransfer(item)
+        if !peer.isTrusted {
+            store.offerAddContactIfNeeded(
+                peerId: peer.id, peerName: peer.name, deviceModel: peer.model,
+                token: peer.token, ip: peer.ip ?? remoteIp, port: nil, peerKind: .webSession
+            )
+        }
+        sendJson(fd, 200, "{\"ok\":true,\"item\":\(AppStore.transferToJsonString(item))}")
+    }
+
+    private func handleWebDownload(_ fd: Int32, req: ParsedRequest, itemId: String) {
+        guard let peer = store.resolveToken(req.extractToken()) else {
+            sendJson(fd, 401, "{\"ok\":false,\"error\":\"未授权\"}")
+            return
+        }
+        guard let item = store.transferById(itemId),
+              item.contactId == peer.id,
+              let path = item.localPath,
+              FileManager.default.fileExists(atPath: path),
+              let fh = FileHandle(forReadingAtPath: path) else {
+            sendJson(fd, 404, "{\"ok\":false,\"error\":\"文件不存在\"}")
+            return
+        }
+        defer { try? fh.close() }
+
+        let totalLen = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
+        var start: Int64 = 0
+        var end: Int64 = max(0, totalLen - 1)
+        var partial = false
+
+        if let range = req.headers["range"], range.hasPrefix("bytes=") {
+            let parts = range.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
+            if let s = Int64(parts[0]) {
+                start = min(max(0, s), max(0, totalLen - 1))
+                if parts.count > 1, let e = Int64(parts[1]) {
+                    end = min(max(start, e), max(0, totalLen - 1))
+                }
+                partial = true
+            }
+        }
+
+        let contentLen = max(0, end - start + 1)
+        let encName = item.fileName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.fileName
+        let disp = req.query["inline"] == "1" ? "inline" : "attachment"
+
+        var header = partial
+            ? "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(start)-\(end)/\(totalLen)\r\n"
+            : "HTTP/1.1 200 OK\r\n"
+        header += "Content-Type: \(item.mimeType)\r\n"
+        header += "Content-Length: \(contentLen)\r\n"
+        header += "Accept-Ranges: bytes\r\n"
+        header += "Content-Disposition: \(disp); filename*=UTF-8''\(encName)\r\n"
+        header += "Access-Control-Allow-Origin: *\r\n"
+        header += "Connection: close\r\n\r\n"
+
+        guard sendAll(fd, Data(header.utf8)) else { return }
+
+        try? fh.seek(toOffset: UInt64(start))
+        var remaining = contentLen
+        while remaining > 0 {
+            let chunk = fh.readData(ofLength: Int(min(65536, remaining)))
+            if chunk.isEmpty { break }
+            if !sendAll(fd, chunk) { break }
+            remaining -= Int64(chunk.count)
+        }
+    }
+
+    // MARK: - Mac Side Effects (Clipboard + Auto-Open Webpage + Native Notification!)
+
+    private func handleIncomingTextSideEffects(text: String, sender: String) {
+        let s = store.settings
+        if s.autoCopyText {
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+        }
+
+        if s.autoOpenUrls, let url = Self.extractFirstUrl(from: text) {
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(url)
+            }
+            notifyUser(title: "灵犀隔空 · 已自动打开网页", body: "\(sender): \(url.absoluteString.prefix(70))")
+        } else {
+            notifyUser(title: "灵犀隔空 · 已复制到剪贴板", body: "\(sender): \(text.prefix(70))")
+        }
+    }
+
+    func notifyUser(title: String, body: String) {
+        guard store.settings.showNotifications else { return }
+        let safeTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
+        let safeBody = body.replacingOccurrences(of: "\"", with: "\\\"")
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        p.arguments = ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""]
+        try? p.run()
+    }
+
+    // MARK: - Low-level Socket I/O
+
+    private func readHttpHeader(_ fd: Int32) -> ParsedRequest? {
+        var buffer = Data()
+        let sep = Data("\r\n\r\n".utf8)
+        var tmp = [UInt8](repeating: 0, count: 8192)
+
+        while buffer.count < 65536 {
+            let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+            if n <= 0 { break }
+            buffer.append(tmp, count: n)
+            if let range = buffer.range(of: sep) {
+                let headData = buffer[..<range.lowerBound]
+                let extraBody = Data(buffer[range.upperBound...])
+                guard let headStr = String(data: headData, encoding: .utf8) else { return nil }
+                let lines = headStr.components(separatedBy: "\r\n")
+                guard let reqLine = lines.first else { return nil }
+                let parts = reqLine.split(separator: " ")
+                guard parts.count >= 2 else { return nil }
+
+                let method = String(parts[0]).uppercased()
+                let rawTarget = String(parts[1])
+                var path = rawTarget
+                var query: [String: String] = [:]
+                if let qIdx = rawTarget.firstIndex(of: "?") {
+                    path = String(rawTarget[..<qIdx])
+                    let qStr = String(rawTarget[rawTarget.index(after: qIdx)...])
+                    for pair in qStr.split(separator: "&") {
+                        let kv = pair.split(separator: "=", maxSplits: 1)
+                        if let k = kv.first {
+                            let key = String(k).removingPercentEncoding ?? String(k)
+                            let val = kv.count > 1 ? (String(kv[1]).removingPercentEncoding ?? String(kv[1])) : ""
+                            query[key] = val
+                        }
+                    }
+                }
+
+                var headers: [String: String] = [:]
+                for line in lines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                    }
+                }
+                return ParsedRequest(method: method, path: path, query: query, headers: headers, initialBody: extraBody)
+            }
+        }
+        return nil
+    }
+
+    private func streamRequestBodyToFile(_ fd: Int32, req: ParsedRequest, dest: URL) -> Int64 {
+        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        guard let fh = FileHandle(forWritingAtPath: dest.path) else { return 0 }
+        defer { try? fh.close() }
+
+        var total: Int64 = 0
+        if req.isChunked {
+            var buf = req.initialBody
+            func fill(_ needed: Int) -> Bool {
+                var tmp = [UInt8](repeating: 0, count: 65536)
+                while buf.count < needed {
+                    let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+                    if n <= 0 { return false }
+                    buf.append(tmp, count: n)
+                }
+                return true
+            }
+            let crlf = Data("\r\n".utf8)
+            while true {
+                var lineRange = buf.range(of: crlf)
+                while lineRange == nil {
+                    var tmp = [UInt8](repeating: 0, count: 8192)
+                    let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+                    if n <= 0 { return total }
+                    buf.append(tmp, count: n)
+                    lineRange = buf.range(of: crlf)
+                }
+                let sizeStr = String(data: buf[..<lineRange!.lowerBound], encoding: .utf8)?
+                    .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? "0"
+                buf.removeSubrange(..<lineRange!.upperBound)
+                guard let chunkLen = Int(sizeStr, radix: 16), chunkLen > 0 else { break }
+                if !fill(chunkLen + 2) { break }
+                fh.write(buf.prefix(chunkLen))
+                total += Int64(chunkLen)
+                buf.removeFirst(chunkLen + 2)
+            }
+        } else if req.contentLength > 0 {
+            var remaining = req.contentLength
+            if !req.initialBody.isEmpty {
+                let take = Int(min(Int64(req.initialBody.count), remaining))
+                fh.write(req.initialBody.prefix(take))
+                total += Int64(take)
+                remaining -= Int64(take)
+            }
+            var tmp = [UInt8](repeating: 0, count: 65536)
+            while remaining > 0 {
+                let toRead = Int(min(Int64(tmp.count), remaining))
+                let n = Darwin.recv(fd, &tmp, toRead, 0)
+                if n <= 0 { break }
+                fh.write(Data(bytes: tmp, count: n))
+                total += Int64(n)
+                remaining -= Int64(n)
+            }
+        }
+        return total
+    }
+
+    private func readRequestBodyData(_ fd: Int32, req: ParsedRequest, maxBytes: Int) -> Data {
+        var out = Data()
+        if req.contentLength > 0 {
+            let target = min(Int(req.contentLength), maxBytes)
+            if !req.initialBody.isEmpty {
+                out.append(req.initialBody.prefix(target))
+            }
+            var tmp = [UInt8](repeating: 0, count: 8192)
+            while out.count < target {
+                let n = Darwin.recv(fd, &tmp, min(tmp.count, target - out.count), 0)
+                if n <= 0 { break }
+                out.append(tmp, count: n)
+            }
+        } else {
+            out = req.initialBody
+        }
+        return out
+    }
+
+    private func sendJson(_ fd: Int32, _ status: Int, _ json: String) {
+        sendResponse(fd, status: status, reason: status < 300 ? "OK" : "Error", contentType: "application/json; charset=utf-8", body: Data(json.utf8))
+    }
+
+    private func sendResponse(
+        _ fd: Int32,
+        status: Int,
+        reason: String,
+        contentType: String,
+        body: Data,
+        extraHeaders: [String: String] = [:]
+    ) {
+        var head = "HTTP/1.1 \(status) \(reason)\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        head += "Content-Length: \(body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
+        head += "Access-Control-Allow-Origin: *\r\n"
+        head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        head += "Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-File-Name, X-Mime-Type, Authorization\r\n"
+        for (k, v) in extraHeaders {
+            head += "\(k): \(v)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
+        _ = sendAll(fd, Data(head.utf8))
+        if !body.isEmpty {
+            _ = sendAll(fd, body)
+        }
+    }
+
+    @discardableResult
+    private func sendAll(_ fd: Int32, _ data: Data) -> Bool {
+        return data.withUnsafeBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return true }
+            var sent = 0
+            while sent < data.count {
+                let n = Darwin.send(fd, base.advanced(by: sent), data.count - sent, 0)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private func uniqueFileUrl(in dir: URL, fileName: String) -> URL {
+        let base = (fileName as NSString).lastPathComponent
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        let clean = base.isEmpty ? "file_\(Int(Date().timeIntervalSince1970))" : base
+        var candidate = dir.appendingPathComponent(clean)
+        if !FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        let stem = (clean as NSString).deletingPathExtension
+        let ext = (clean as NSString).pathExtension
+        var idx = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let name = ext.isEmpty ? "\(stem)_\(idx)" : "\(stem)_\(idx).\(ext)"
+            candidate = dir.appendingPathComponent(name)
+            idx += 1
+        }
+        return candidate
+    }
+
+    // MARK: - Static Utilities
+
+    static func extractFirstUrl(from text: String) -> URL? {
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+            return nil
+        }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        for match in detector.matches(in: text, options: [], range: range) {
+            if let url = match.url, let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https") {
+                return url
+            }
+        }
+        return nil
+    }
+
+    static func detectPrimaryLanIp() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var candidates: [(priority: Int, ip: String)] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let iface = cur.pointee
+            let flags = Int32(iface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback, let addrPtr = iface.ifa_addr, addrPtr.pointee.sa_family == UInt8(AF_INET) {
+                let name = String(cString: iface.ifa_name)
+                if !name.hasPrefix("utun") && !name.hasPrefix("awdl") && !name.hasPrefix("llw") && !name.hasPrefix("bridge") {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addrPtr, socklen_t(addrPtr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuf)
+                        if !ip.hasPrefix("169.254.") && !ip.hasPrefix("127.") {
+                            let prio = name == "en0" ? 1 : (name == "en1" ? 2 : (name.hasPrefix("en") ? 3 : 4))
+                            candidates.append((prio, ip))
+                        }
+                    }
+                }
+            }
+            ptr = iface.ifa_next
+        }
+        return candidates.sorted { $0.priority < $1.priority }.first?.ip
+    }
+
+    static func makeTouchIconPng() -> Data {
+        let size = NSSize(width: 180, height: 180)
+        let img = NSImage(size: size)
+        img.lockFocus()
+        let rect = NSRect(origin: .zero, size: size)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 38, yRadius: 38)
+        NSGradient(starting: NSColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1.0),
+                   ending: NSColor(red: 0.15, green: 0.39, blue: 0.92, alpha: 1.0))?.draw(in: path, angle: -45)
+        NSColor.white.setStroke()
+        let arc1 = NSBezierPath()
+        arc1.lineWidth = 11
+        arc1.lineCapStyle = .round
+        arc1.appendArc(withCenter: NSPoint(x: 90, y: 90), radius: 52, startAngle: -35, endAngle: 215)
+        arc1.stroke()
+
+        let arc2 = NSBezierPath()
+        arc2.lineWidth = 11
+        arc2.lineCapStyle = .round
+        arc2.appendArc(withCenter: NSPoint(x: 90, y: 90), radius: 32, startAngle: -35, endAngle: 215)
+        arc2.stroke()
+
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: NSRect(x: 78, y: 78, width: 24, height: 24)).fill()
+        img.unlockFocus()
+
+        guard let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else {
+            return Data()
+        }
+        return png
+    }
+}
