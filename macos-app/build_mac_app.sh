@@ -12,9 +12,10 @@ RES_DIR="$CONTENTS/Resources"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
-echo "🔨 正在使用 Apple Swift 编译原生 macOS 应用 (arm64)..."
+echo "🔨 正在使用 Apple Swift 编译原生 macOS 应用 (arm64, macOS 13.0+)..."
 swiftc \
   -O \
+  -target arm64-apple-macosx13.0 \
   -swift-version 5 \
   -parse-as-library \
   -framework SwiftUI \
