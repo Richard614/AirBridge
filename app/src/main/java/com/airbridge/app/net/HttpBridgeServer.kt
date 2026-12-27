@@ -131,7 +131,7 @@ class HttpBridgeServer(
             headers["cookie"]?.split(';')?.forEach { part ->
                 val kv = part.trim().split('=', limit = 2)
                 if (kv.size == 2 && kv[0] == "ab_token" && kv[1].isNotBlank()) {
-                    return decodeUrl(kv[1])
+                    return runCatching { URLDecoder.decode(kv[1], "UTF-8") }.getOrDefault(kv[1])
                 }
             }
             return null
