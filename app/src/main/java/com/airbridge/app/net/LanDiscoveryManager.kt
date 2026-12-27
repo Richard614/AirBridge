@@ -86,6 +86,7 @@ class LanDiscoveryManager(
                     broadcast = true
                     bind(InetSocketAddress(UDP_DISCOVERY_PORT))
                 }
+                WifiNetworkBinder.bindDatagramToWifi(sock)
                 udpSocket = sock
 
                 udpProbeJob = scope.launch(Dispatchers.IO) {
@@ -272,7 +273,7 @@ class LanDiscoveryManager(
             }
             val mimeType = resolver.getType(uri) ?: ContactRepository.guessMimeFromName(displayName)
             val url = URL("http://${peer.ip}:${peer.port}/receive/file")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            val conn = WifiNetworkBinder.openLanConnection(url).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 8_000
@@ -322,7 +323,7 @@ class LanDiscoveryManager(
                 .put("senderName", senderName)
                 .toString()
                 .toByteArray(Charsets.UTF_8)
-            val conn = (url.openConnection() as HttpURLConnection).apply {
+            val conn = WifiNetworkBinder.openLanConnection(url).apply {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 6_000

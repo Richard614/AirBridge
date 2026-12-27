@@ -123,6 +123,8 @@ data class ServerRuntimeState(
     val isRunning: Boolean = false,
     val mdnsActive: Boolean = false,
     val isScanningLan: Boolean = false,
+    val isVpnActive: Boolean = false,
+    val isWifiBypassActive: Boolean = false,
     val primaryIp: String? = null,
     val allIps: List<String> = emptyList(),
     val port: Int = 8765,

@@ -97,6 +97,7 @@ class HttpBridgeServer(
 
     private suspend fun handleClient(socket: Socket) {
         try {
+            WifiNetworkBinder.bindSocketToWifi(socket)
             socket.tcpNoDelay = true
             socket.soTimeout = 30_000
             val input = BufferedInputStream(socket.getInputStream(), 64 * 1024)

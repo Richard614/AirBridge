@@ -24,6 +24,7 @@ import com.airbridge.app.net.HttpBridgeServer
 import com.airbridge.app.net.LanDiscoveryManager
 import com.airbridge.app.net.MdnsResponder
 import com.airbridge.app.net.NetworkUtils
+import com.airbridge.app.net.WifiNetworkBinder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -99,6 +100,7 @@ class AirBridgeService : Service() {
         }
 
         acquireWifiLock()
+        WifiNetworkBinder.refreshAndBindProcess(this)
         httpServer.start(settings.port)
         mdnsResponder.start(settings.mdnsHost, settings.port, settings.deviceName)
         lanDiscovery.start()
@@ -116,6 +118,7 @@ class AirBridgeService : Service() {
     private fun stopAll() {
         unregisterNetworkWatcher()
         releaseWifiLock()
+        WifiNetworkBinder.clearProcessBinding(this)
         if (::lanDiscovery.isInitialized) lanDiscovery.stop()
         if (::httpServer.isInitialized) httpServer.stop()
         if (::mdnsResponder.isInitialized) mdnsResponder.stop()
@@ -126,6 +129,7 @@ class AirBridgeService : Service() {
     }
 
     private fun refreshNetworkState() {
+        WifiNetworkBinder.refreshAndBindProcess(this)
         val repo = (application as AirBridgeApp).repository
         val settings = repo.settings.value
         val ips = NetworkUtils.getLocalIpv4Addresses()
@@ -136,6 +140,8 @@ class AirBridgeService : Service() {
             it.copy(
                 isRunning = true,
                 mdnsActive = mdnsResponder.isResponderActive,
+                isVpnActive = WifiNetworkBinder.isVpnDetected,
+                isWifiBypassActive = WifiNetworkBinder.isBoundToWifi,
                 primaryIp = primary,
                 allIps = ips,
                 port = settings.port,

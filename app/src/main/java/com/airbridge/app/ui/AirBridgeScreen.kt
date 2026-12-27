@@ -322,11 +322,21 @@ fun AirBridgeScreen(
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold
                         )
+                        val subtitleText = buildString {
+                            append(runtimeState.ipUrl ?: "未连接 Wi-Fi / 热点")
+                            if (runtimeState.isVpnActive) {
+                                append(if (runtimeState.isWifiBypassActive) " · 已自动绕过 VPN" else " · VPN 限制中")
+                            }
+                        }
                         Text(
-                            text = runtimeState.ipUrl ?: "未连接 Wi-Fi / 热点",
+                            text = subtitleText,
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (runtimeState.isVpnActive && !runtimeState.isWifiBypassActive) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                         )
                     }
                 },
