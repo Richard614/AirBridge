@@ -13,11 +13,11 @@ import android.graphics.Shader
 import android.util.Log
 import com.airbridge.app.data.ContactRepository
 import com.airbridge.app.model.IncomingApprovalRequest
+import com.airbridge.app.model.PostTransferContactPrompt
 import com.airbridge.app.model.TransferDirection
 import com.airbridge.app.model.TransferItem
 import com.airbridge.app.model.TransferKind
 import com.airbridge.app.model.TransferStatus
-import com.airbridge.app.model.TrustedContact
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -42,10 +42,11 @@ import java.util.Locale
 import java.util.UUID
 
 /**
- * Pure Kotlin streaming HTTP/1.1 + SSE server optimized for Android <-> iPhone LAN transfers.
- * - Zero RAM bloat: streams multi-GB 4K videos directly between sockets and MediaStore/files.
- * - Supports Content-Length, chunked transfer encoding, multipart/form-data, and HTTP Range downloads.
- * - Authenticates paired iPhones via persistent Trusted Contact tokens (header, query, Bearer, or Cookie).
+ * Pure Kotlin streaming HTTP/1.1 + SSE server optimized for Android <-> iPhone/macOS LAN transfers.
+ * Supports:
+ * - Zero-QR instant guest check-in (/api/guest/hello) so devices appear in Android Nearby Radar immediately
+ * - Post-transfer "Add as Trusted Contact" promotion without reconnecting
+ * - Direct streaming uploads/downloads for multi-GB 4K videos with zero RAM bloat
  */
 class HttpBridgeServer(
     private val context: Context,
@@ -149,6 +150,7 @@ class HttpBridgeServer(
             return
         }
 
+        val remoteIp = socket.inetAddress?.hostAddress ?: "unknown"
         val path = req.path
         when {
             req.method == "GET" && (path == "/" || path == "/pair" || path == "/index.html") -> {
@@ -194,6 +196,48 @@ class HttpBridgeServer(
                 )
             }
 
+            // Zero-QR instant check-in so iPhone/Mac appears immediately in Android's Nearby Devices!
+            req.method == "POST" && path == "/api/guest/hello" -> {
+                val bodyStr = readBodyString(input, req, maxBytes = 64 * 1024)
+                val body = runCatching { JSONObject(bodyStr) }.getOrNull() ?: JSONObject()
+                val deviceName = body.optString("deviceName", "附近设备")
+                val deviceModel = body.optString("deviceModel", "Apple · Browser")
+                val identity = repository.registerOrRefreshGuest(
+                    existingToken = req.extractToken(),
+                    deviceName = deviceName,
+                    deviceModel = deviceModel,
+                    remoteIp = remoteIp
+                )
+                val s = repository.settings.value
+                val rt = repository.runtimeState.value
+                val resp = JSONObject()
+                    .put("ok", true)
+                    .put("token", identity.token)
+                    .put("contactId", identity.id)
+                    .put("contactName", identity.name)
+                    .put("isTrusted", identity.isTrusted)
+                    .put("autoAccept", identity.autoAccept)
+                    .put("androidName", s.deviceName)
+                    .put("mdnsUrl", rt.mdnsUrl)
+                    .put("ipUrl", rt.ipUrl ?: JSONObject.NULL)
+                    .put(
+                        "shortcutUploadUrl",
+                        "${rt.bestReachableUrl}/api/quick-upload?token=${encodeUrl(identity.token)}"
+                    )
+                val extraHeaders = mapOf(
+                    "Set-Cookie" to "ab_token=${encodeUrl(identity.token)}; Path=/; Max-Age=315360000; SameSite=Lax"
+                )
+                writeResponse(
+                    output,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    resp.toString().toByteArray(Charsets.UTF_8),
+                    extraHeaders
+                )
+            }
+
+            // Optional 6-digit pairing code endpoint (still supported for explicit pre-pairing)
             req.method == "POST" && path == "/api/pair/complete" -> {
                 val bodyStr = readBodyString(input, req, maxBytes = 64 * 1024)
                 val body = runCatching { JSONObject(bodyStr) }.getOrNull()
@@ -202,12 +246,12 @@ class HttpBridgeServer(
                     return
                 }
                 val code = body.optString("code", "").trim()
-                val deviceName = body.optString("deviceName", "我的 iPhone")
-                val deviceModel = body.optString("deviceModel", "iPhone · Safari")
+                val deviceName = body.optString("deviceName", "我的设备")
+                val deviceModel = body.optString("deviceModel", "Apple · Browser")
 
-                val contact = repository.completePairing(code, deviceName, deviceModel)
+                val contact = repository.completePairing(code, deviceName, deviceModel, remoteIp)
                 if (contact == null) {
-                    writeError(output, 403, "配对码无效或已过期，请在安卓端重新打开配对二维码")
+                    writeError(output, 403, "配对码无效或已过期")
                     return
                 }
                 val s = repository.settings.value
@@ -217,13 +261,14 @@ class HttpBridgeServer(
                     .put("token", contact.token)
                     .put("contactId", contact.id)
                     .put("contactName", contact.name)
+                    .put("isTrusted", true)
                     .put("autoAccept", contact.autoAccept)
                     .put("androidName", s.deviceName)
                     .put("mdnsUrl", rt.mdnsUrl)
                     .put("ipUrl", rt.ipUrl ?: JSONObject.NULL)
                     .put(
                         "shortcutUploadUrl",
-                        "${rt.mdnsUrl}/api/quick-upload?token=${encodeUrl(contact.token)}"
+                        "${rt.bestReachableUrl}/api/quick-upload?token=${encodeUrl(contact.token)}"
                     )
 
                 val extraHeaders = mapOf(
@@ -240,11 +285,11 @@ class HttpBridgeServer(
             }
 
             req.method == "GET" && path == "/api/status" -> {
-                val contact = requireContact(req, output) ?: return
-                repository.touchContact(contact.id)
+                val identity = requirePeerIdentity(req, output) ?: return
+                if (identity.isTrusted) repository.touchContact(identity.id)
                 val s = repository.settings.value
                 val rt = repository.runtimeState.value
-                val items = repository.transfers.value.filter { it.contactId == contact.id }.take(50)
+                val items = repository.transfers.value.filter { it.contactId == identity.id }.take(50)
                 val itemsArr = JSONArray()
                 items.forEach { itemsArr.put(repository.transferToJson(it)) }
 
@@ -256,12 +301,13 @@ class HttpBridgeServer(
                     .put(
                         "contact",
                         JSONObject()
-                            .put("id", contact.id)
-                            .put("name", contact.name)
-                            .put("autoAccept", contact.autoAccept)
+                            .put("id", identity.id)
+                            .put("name", identity.name)
+                            .put("isTrusted", identity.isTrusted)
+                            .put("autoAccept", identity.autoAccept)
                             .put(
                                 "shortcutUploadUrl",
-                                "${rt.mdnsUrl}/api/quick-upload?token=${encodeUrl(contact.token)}"
+                                "${rt.bestReachableUrl}/api/quick-upload?token=${encodeUrl(identity.token)}"
                             )
                     )
                     .put("items", itemsArr)
@@ -269,30 +315,43 @@ class HttpBridgeServer(
             }
 
             req.method == "GET" && path == "/api/events" -> {
-                val contact = requireContact(req, output) ?: return
-                handleSseStream(socket, contact, output)
+                val identity = requirePeerIdentity(req, output) ?: return
+                handleSseStream(socket, identity, output)
             }
 
             req.method == "POST" && (path == "/api/upload" || path == "/api/quick-upload") -> {
-                val contact = requireContact(req, output) ?: return
-                handleUpload(req, contact, input, output)
+                val identity = requirePeerIdentity(req, output) ?: return
+                handleUpload(req, identity, remoteIp, input, output)
             }
 
             req.method == "POST" && path == "/api/text" -> {
-                val contact = requireContact(req, output) ?: return
-                handleIncomingText(req, contact, input, output)
+                val identity = requirePeerIdentity(req, output) ?: return
+                handleIncomingText(req, identity, remoteIp, input, output)
             }
 
             req.method == "GET" && path.startsWith("/api/download/") -> {
-                val contact = requireContact(req, output) ?: return
+                val identity = requirePeerIdentity(req, output) ?: return
                 val itemId = path.removePrefix("/api/download/").substringBefore('/')
-                handleDownload(req, contact, itemId, output)
+                handleDownload(req, identity, itemId, output)
             }
 
             req.method == "POST" && path.startsWith("/api/items/") && path.endsWith("/ack") -> {
-                val contact = requireContact(req, output) ?: return
+                val identity = requirePeerIdentity(req, output) ?: return
                 val itemId = path.removePrefix("/api/items/").removeSuffix("/ack")
-                repository.markItemDownloaded(itemId, contact.id)
+                repository.markItemDownloaded(itemId, identity.id)
+                if (!identity.isTrusted) {
+                    repository.offerAddContactAfterTransfer(
+                        PostTransferContactPrompt(
+                            peerId = identity.id,
+                            peerName = identity.name,
+                            deviceModel = identity.deviceModel,
+                            token = identity.token,
+                            ip = identity.ip ?: remoteIp,
+                            port = identity.port,
+                            peerKind = identity.kind
+                        )
+                    )
+                }
                 writeJson(output, 200, JSONObject().put("ok", true))
             }
 
@@ -302,22 +361,22 @@ class HttpBridgeServer(
         }
     }
 
-    private fun requireContact(req: HttpRequest, output: OutputStream): TrustedContact? {
+    private fun requirePeerIdentity(req: HttpRequest, output: OutputStream): ContactRepository.ActivePeerIdentity? {
         val token = req.extractToken()
-        val contact = repository.findContactByToken(token)
-        if (contact == null) {
-            writeError(output, 401, "未登记的设备或配对已失效，请重新扫码配对")
+        val identity = repository.resolveIdentityByToken(token)
+        if (identity == null) {
+            writeError(output, 401, "会话已失效，请刷新页面重新连入局域网")
             return null
         }
-        return contact
+        return identity
     }
 
     private suspend fun handleSseStream(
         socket: Socket,
-        contact: TrustedContact,
+        identity: ContactRepository.ActivePeerIdentity,
         output: OutputStream
     ) {
-        socket.soTimeout = 0 // Keep SSE connection open indefinitely
+        socket.soTimeout = 0
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
             append("Content-Type: text/event-stream; charset=utf-8\r\n")
@@ -328,13 +387,14 @@ class HttpBridgeServer(
         output.write(header.toByteArray(Charsets.UTF_8))
         val hello = JSONObject()
             .put("type", "connected")
-            .put("contactId", contact.id)
+            .put("contactId", identity.id)
+            .put("isTrusted", identity.isTrusted)
             .put("androidName", repository.settings.value.deviceName)
             .toString()
         output.write("data: $hello\n\n".toByteArray(Charsets.UTF_8))
         output.flush()
 
-        repository.markContactOnline(contact.id, true)
+        repository.markContactOnline(identity.id, true)
 
         val heartbeatJob = scope.launch(Dispatchers.IO) {
             while (isActive && !socket.isClosed) {
@@ -352,8 +412,8 @@ class HttpBridgeServer(
         }
 
         try {
-            repository.sseEvents.collect { (targetContactId, payload) ->
-                if (targetContactId == "*" || targetContactId == contact.id) {
+            repository.sseEvents.collect { (targetId, payload) ->
+                if (targetId == "*" || targetId == identity.id) {
                     synchronized(output) {
                         output.write("data: $payload\n\n".toByteArray(Charsets.UTF_8))
                         output.flush()
@@ -364,17 +424,18 @@ class HttpBridgeServer(
             // Client disconnected
         } finally {
             heartbeatJob.cancel()
-            repository.markContactOnline(contact.id, false)
+            repository.markContactOnline(identity.id, false)
         }
     }
 
     private suspend fun handleUpload(
         req: HttpRequest,
-        contact: TrustedContact,
+        identity: ContactRepository.ActivePeerIdentity,
+        remoteIp: String,
         input: BufferedInputStream,
         output: OutputStream
     ) {
-        repository.touchContact(contact.id)
+        if (identity.isTrusted) repository.touchContact(identity.id)
 
         val rawName = req.headers["x-file-name"]?.let { decodeUrl(it) }
             ?: req.query["name"]?.takeIf { it.isNotBlank() }
@@ -387,13 +448,13 @@ class HttpBridgeServer(
             }
             ?: ContactRepository.guessMimeFromName(rawName)
 
-        if (!contact.autoAccept) {
+        if (!identity.autoAccept) {
             val reqId = UUID.randomUUID().toString()
             val approved = withTimeoutOrNull(60_000L) {
                 repository.requestIncomingApproval(
                     IncomingApprovalRequest(
                         id = reqId,
-                        contactName = contact.name,
+                        contactName = identity.name,
                         fileName = rawName,
                         sizeBytes = req.contentLength.coerceAtLeast(0L),
                         kind = TransferKind.FILE
@@ -407,11 +468,10 @@ class HttpBridgeServer(
         }
 
         val saveToGallery = repository.settings.value.autoSavePhotosToGallery
-
         val savedItem = if (req.contentType.startsWith("multipart/form-data", ignoreCase = true)) {
-            receiveMultipartUpload(req, contact, input, saveToGallery)
+            receiveMultipartUpload(req, identity, remoteIp, input, saveToGallery)
         } else {
-            receiveRawUpload(req, contact, input, rawName, rawMime, saveToGallery)
+            receiveRawUpload(req, identity, remoteIp, input, rawName, rawMime, saveToGallery)
         }
 
         if (savedItem == null) {
@@ -421,6 +481,21 @@ class HttpBridgeServer(
 
         repository.addTransfer(savedItem)
         onIncomingTransferSaved(savedItem)
+
+        if (!identity.isTrusted) {
+            repository.offerAddContactAfterTransfer(
+                PostTransferContactPrompt(
+                    peerId = identity.id,
+                    peerName = identity.name,
+                    deviceModel = identity.deviceModel,
+                    token = identity.token,
+                    ip = identity.ip ?: remoteIp,
+                    port = identity.port,
+                    peerKind = identity.kind
+                )
+            )
+        }
+
         writeJson(
             output,
             200,
@@ -432,7 +507,8 @@ class HttpBridgeServer(
 
     private fun receiveRawUpload(
         req: HttpRequest,
-        contact: TrustedContact,
+        identity: ContactRepository.ActivePeerIdentity,
+        remoteIp: String,
         input: BufferedInputStream,
         fileName: String,
         mimeType: String,
@@ -456,8 +532,14 @@ class HttpBridgeServer(
             id = UUID.randomUUID().toString(),
             direction = TransferDirection.INCOMING,
             kind = TransferKind.FILE,
-            contactId = contact.id,
-            contactName = contact.name,
+            contactId = identity.id,
+            contactName = identity.name,
+            peerModel = identity.deviceModel,
+            peerIp = identity.ip ?: remoteIp,
+            peerPort = identity.port,
+            peerKind = identity.kind,
+            peerToken = identity.token,
+            isFromTrustedContact = identity.isTrusted,
             fileName = handle.displayName,
             mimeType = mimeType,
             sizeBytes = bytesWritten,
@@ -467,13 +549,10 @@ class HttpBridgeServer(
         )
     }
 
-    /**
-     * Handles multipart/form-data (useful for iOS Shortcuts "Form" uploads).
-     * Reads the first file part and saves it cleanly.
-     */
     private fun receiveMultipartUpload(
         req: HttpRequest,
-        contact: TrustedContact,
+        identity: ContactRepository.ActivePeerIdentity,
+        remoteIp: String,
         input: BufferedInputStream,
         saveToGallery: Boolean
     ): TransferItem? {
@@ -491,7 +570,7 @@ class HttpBridgeServer(
 
         val firstPos = indexOfBytes(raw, boundaryBytes, 0)
         if (firstPos < 0) return null
-        val headerStart = firstPos + boundaryBytes.size + 2 // skip \r\n
+        val headerStart = firstPos + boundaryBytes.size + 2
         val headerEnd = indexOfBytes(raw, "\r\n\r\n".toByteArray(Charsets.ISO_8859_1), headerStart)
         if (headerEnd < 0) return null
 
@@ -500,7 +579,7 @@ class HttpBridgeServer(
         val nextBoundary = indexOfBytes(raw, ("\r\n--$boundary").toByteArray(Charsets.ISO_8859_1), contentStart)
         if (nextBoundary < 0) return null
 
-        val fileName = parseFilenameFromDisposition(partHeaders) ?: "iphone_file_${System.currentTimeMillis()}"
+        val fileName = parseFilenameFromDisposition(partHeaders) ?: "peer_file_${System.currentTimeMillis()}"
         val partMime = Regex("Content-Type:\\s*([^\\r\\n;]+)", RegexOption.IGNORE_CASE)
             .find(partHeaders)?.groupValues?.get(1)?.trim()
             ?: ContactRepository.guessMimeFromName(fileName)
@@ -521,8 +600,14 @@ class HttpBridgeServer(
             id = UUID.randomUUID().toString(),
             direction = TransferDirection.INCOMING,
             kind = TransferKind.FILE,
-            contactId = contact.id,
-            contactName = contact.name,
+            contactId = identity.id,
+            contactName = identity.name,
+            peerModel = identity.deviceModel,
+            peerIp = identity.ip ?: remoteIp,
+            peerPort = identity.port,
+            peerKind = identity.kind,
+            peerToken = identity.token,
+            isFromTrustedContact = identity.isTrusted,
             fileName = handle.displayName,
             mimeType = partMime,
             sizeBytes = fileLen.toLong(),
@@ -534,11 +619,12 @@ class HttpBridgeServer(
 
     private suspend fun handleIncomingText(
         req: HttpRequest,
-        contact: TrustedContact,
+        identity: ContactRepository.ActivePeerIdentity,
+        remoteIp: String,
         input: BufferedInputStream,
         output: OutputStream
     ) {
-        repository.touchContact(contact.id)
+        if (identity.isTrusted) repository.touchContact(identity.id)
         val rawBody = readBodyString(input, req, maxBytes = 2 * 1024 * 1024)
         val text = runCatching { JSONObject(rawBody).optString("text", "") }
             .getOrDefault(rawBody)
@@ -549,13 +635,13 @@ class HttpBridgeServer(
             return
         }
 
-        if (!contact.autoAccept) {
+        if (!identity.autoAccept) {
             val reqId = UUID.randomUUID().toString()
             val approved = withTimeoutOrNull(60_000L) {
                 repository.requestIncomingApproval(
                     IncomingApprovalRequest(
                         id = reqId,
-                        contactName = contact.name,
+                        contactName = identity.name,
                         fileName = text.take(40),
                         sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
                         kind = TransferKind.TEXT
@@ -579,8 +665,14 @@ class HttpBridgeServer(
             id = UUID.randomUUID().toString(),
             direction = TransferDirection.INCOMING,
             kind = TransferKind.TEXT,
-            contactId = contact.id,
-            contactName = contact.name,
+            contactId = identity.id,
+            contactName = identity.name,
+            peerModel = identity.deviceModel,
+            peerIp = identity.ip ?: remoteIp,
+            peerPort = identity.port,
+            peerKind = identity.kind,
+            peerToken = identity.token,
+            isFromTrustedContact = identity.isTrusted,
             fileName = "文本消息",
             mimeType = "text/plain",
             sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
@@ -589,17 +681,32 @@ class HttpBridgeServer(
         )
         repository.addTransfer(item)
         onIncomingTransferSaved(item)
+
+        if (!identity.isTrusted) {
+            repository.offerAddContactAfterTransfer(
+                PostTransferContactPrompt(
+                    peerId = identity.id,
+                    peerName = identity.name,
+                    deviceModel = identity.deviceModel,
+                    token = identity.token,
+                    ip = identity.ip ?: remoteIp,
+                    port = identity.port,
+                    peerKind = identity.kind
+                )
+            )
+        }
+
         writeJson(output, 200, JSONObject().put("ok", true).put("item", repository.transferToJson(item)))
     }
 
     private fun handleDownload(
         req: HttpRequest,
-        contact: TrustedContact,
+        identity: ContactRepository.ActivePeerIdentity,
         itemId: String,
         output: OutputStream
     ) {
         val item = repository.getTransferById(itemId)
-        if (item == null || item.contactId != contact.id || item.localPath.isNullOrBlank()) {
+        if (item == null || item.contactId != identity.id || item.localPath.isNullOrBlank()) {
             writeError(output, 404, "文件不存在或已被清理")
             return
         }
@@ -728,7 +835,6 @@ class HttpBridgeServer(
                 val sizeLine = readAsciiLine(input) ?: break
                 val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
                 if (chunkSize == 0) {
-                    // Consume trailing CRLF
                     readAsciiLine(input)
                     break
                 }
@@ -740,7 +846,7 @@ class HttpBridgeServer(
                     remaining -= read
                     total += read
                 }
-                readAsciiLine(input) // chunk trailing CRLF
+                readAsciiLine(input)
             }
         } else if (req.contentLength >= 0L) {
             var remaining = req.contentLength

@@ -21,6 +21,7 @@ import com.airbridge.app.MainActivity
 import com.airbridge.app.model.TransferItem
 import com.airbridge.app.model.TransferKind
 import com.airbridge.app.net.HttpBridgeServer
+import com.airbridge.app.net.LanDiscoveryManager
 import com.airbridge.app.net.MdnsResponder
 import com.airbridge.app.net.NetworkUtils
 import kotlinx.coroutines.CoroutineScope
@@ -31,15 +32,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-/**
- * Persistent foreground service keeping the LAN HTTP server and mDNS Bonjour responder alive
- * so paired iPhones never experience "cannot find device" when Android is in the background.
- */
 class AirBridgeService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var httpServer: HttpBridgeServer
     private lateinit var mdnsResponder: MdnsResponder
+    private lateinit var lanDiscovery: LanDiscoveryManager
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -48,6 +46,7 @@ class AirBridgeService : Service() {
         createNotificationChannels()
         val app = application as AirBridgeApp
         mdnsResponder = MdnsResponder(this, scope)
+        lanDiscovery = LanDiscoveryManager(this, app.repository, scope)
         httpServer = HttpBridgeServer(
             context = this,
             repository = app.repository,
@@ -66,6 +65,12 @@ class AirBridgeService : Service() {
             ACTION_RESTART -> {
                 stopAll()
                 startAll()
+            }
+            ACTION_SCAN_NOW -> {
+                if (::lanDiscovery.isInitialized) {
+                    lanDiscovery.triggerScanNow()
+                }
+                refreshNetworkState()
             }
             else -> {
                 startAll()
@@ -86,7 +91,7 @@ class AirBridgeService : Service() {
         val repo = (application as AirBridgeApp).repository
         val settings = repo.settings.value
 
-        val notif = buildForegroundNotification("运行中 · ${settings.mdnsHost}:${settings.port}")
+        val notif = buildForegroundNotification("局域网已就绪 · 端口 ${settings.port}")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIF_ID_SERVICE, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         } else {
@@ -96,6 +101,7 @@ class AirBridgeService : Service() {
         acquireWifiLock()
         httpServer.start(settings.port)
         mdnsResponder.start(settings.mdnsHost, settings.port, settings.deviceName)
+        lanDiscovery.start()
         registerNetworkWatcher()
         refreshNetworkState()
 
@@ -110,11 +116,12 @@ class AirBridgeService : Service() {
     private fun stopAll() {
         unregisterNetworkWatcher()
         releaseWifiLock()
+        if (::lanDiscovery.isInitialized) lanDiscovery.stop()
         if (::httpServer.isInitialized) httpServer.stop()
         if (::mdnsResponder.isInitialized) mdnsResponder.stop()
         val repo = (application as AirBridgeApp).repository
         repo.updateRuntimeState {
-            it.copy(isRunning = false, mdnsActive = false, onlineContactIds = emptySet())
+            it.copy(isRunning = false, mdnsActive = false, isScanningLan = false, onlineContactIds = emptySet())
         }
     }
 
@@ -139,10 +146,11 @@ class AirBridgeService : Service() {
 
         if (primary != null && primary != prevIp) {
             mdnsResponder.announceNow()
+            lanDiscovery.triggerScanNow()
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(
                 NOTIF_ID_SERVICE,
-                buildForegroundNotification("已就绪 · ${settings.mdnsHost}:${settings.port} ($primary)")
+                buildForegroundNotification("在线 · http://$primary:${settings.port}")
             )
         }
     }
@@ -157,6 +165,7 @@ class AirBridgeService : Service() {
                 override fun onAvailable(network: Network) {
                     refreshNetworkState()
                     mdnsResponder.announceNow()
+                    lanDiscovery.triggerScanNow()
                 }
 
                 override fun onLost(network: Network) {
@@ -208,7 +217,7 @@ class AirBridgeService : Service() {
                 "灵犀隔空常驻服务",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "保持局域网与 Bonjour 发现服务在线，确保 iPhone 随时可连"
+                description = "保持局域网设备发现与隔空传输服务在线"
             }
         )
         nm.createNotificationChannel(
@@ -217,7 +226,7 @@ class AirBridgeService : Service() {
                 "隔空接收提醒",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "收到已登记联络人发来的照片、文件或文本时通知"
+                description = "收到照片、文件或文本时通知"
             }
         )
     }
@@ -237,7 +246,7 @@ class AirBridgeService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_SERVICE)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("灵犀隔空已开启")
+            .setContentTitle("灵犀隔空在线")
             .setContentText(content)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -255,7 +264,7 @@ class AirBridgeService : Service() {
         val title = if (item.kind == TransferKind.TEXT) {
             "收到来自 ${item.contactName} 的文本（已复制）"
         } else {
-            "已自动保存来自 ${item.contactName} 的文件"
+            "已保存来自 ${item.contactName} 的文件"
         }
         val body = if (item.kind == TransferKind.TEXT) {
             item.textContent.orEmpty().take(80)
@@ -277,24 +286,26 @@ class AirBridgeService : Service() {
         const val ACTION_START = "com.airbridge.app.START"
         const val ACTION_STOP = "com.airbridge.app.STOP"
         const val ACTION_RESTART = "com.airbridge.app.RESTART"
+        const val ACTION_SCAN_NOW = "com.airbridge.app.SCAN_NOW"
 
         private const val CHANNEL_SERVICE = "airbridge_service"
         private const val CHANNEL_TRANSFERS = "airbridge_transfers"
         private const val NOTIF_ID_SERVICE = 1001
 
         fun start(context: Context) {
-            val intent = Intent(context, AirBridgeService::class.java).setAction(ACTION_START)
-            context.startForegroundService(intent)
+            context.startForegroundService(Intent(context, AirBridgeService::class.java).setAction(ACTION_START))
         }
 
         fun restart(context: Context) {
-            val intent = Intent(context, AirBridgeService::class.java).setAction(ACTION_RESTART)
-            context.startForegroundService(intent)
+            context.startForegroundService(Intent(context, AirBridgeService::class.java).setAction(ACTION_RESTART))
+        }
+
+        fun scanNow(context: Context) {
+            context.startForegroundService(Intent(context, AirBridgeService::class.java).setAction(ACTION_SCAN_NOW))
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, AirBridgeService::class.java).setAction(ACTION_STOP)
-            context.startService(intent)
+            context.startService(Intent(context, AirBridgeService::class.java).setAction(ACTION_STOP))
         }
     }
 }

@@ -13,10 +13,9 @@
   <style>
     :root {
       --bg: #0b1120;
-      --surface: rgba(21, 30, 50, 0.88);
-      --surface-solid: #151e32;
-      --surface-2: rgba(30, 41, 59, 0.72);
-      --border: rgba(148, 163, 184, 0.16);
+      --surface: rgba(21, 30, 50, 0.9);
+      --surface-2: rgba(30, 41, 59, 0.78);
+      --border: rgba(148, 163, 184, 0.18);
       --text: #f1f5f9;
       --muted: #94a3b8;
       --accent: #0a84ff;
@@ -30,8 +29,7 @@
     @media (prefers-color-scheme: light) {
       :root {
         --bg: #f2f5fa;
-        --surface: rgba(255, 255, 255, 0.92);
-        --surface-solid: #ffffff;
+        --surface: rgba(255, 255, 255, 0.94);
         --surface-2: #edf2f9;
         --border: rgba(15, 23, 42, 0.08);
         --text: #0f172a;
@@ -65,14 +63,11 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 2px;
+      padding: 4px 2px;
+      gap: 10px;
     }
 
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }
+    .brand { display: flex; align-items: center; gap: 12px; }
 
     .brand-icon {
       width: 42px;
@@ -86,18 +81,8 @@
       flex-shrink: 0;
     }
 
-    .brand h1 {
-      margin: 0;
-      font-size: 20px;
-      font-weight: 700;
-      letter-spacing: -0.02em;
-    }
-
-    .brand small {
-      display: block;
-      color: var(--muted);
-      font-size: 12px;
-    }
+    .brand h1 { margin: 0; font-size: 20px; font-weight: 700; }
+    .brand small { display: block; color: var(--muted); font-size: 12px; }
 
     .pill {
       display: inline-flex;
@@ -110,14 +95,10 @@
       font-size: 12px;
       font-weight: 600;
       color: var(--muted);
+      white-space: nowrap;
     }
 
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--muted);
-    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
     .dot.online { background: var(--green); box-shadow: 0 0 0 4px rgba(48, 209, 88, 0.22); }
     .dot.warn { background: var(--amber); }
 
@@ -143,52 +124,37 @@
     .muted { color: var(--muted); font-size: 13px; }
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
-    /* Dropzone */
     .dropzone {
       border: 2px dashed rgba(10, 132, 255, 0.45);
       border-radius: 18px;
-      padding: 26px 18px;
+      padding: 22px 16px;
       text-align: center;
       background: var(--accent-soft);
       cursor: pointer;
-      transition: transform 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+      transition: transform 0.15s ease, border-color 0.15s ease;
     }
     .dropzone.dragover {
       border-color: var(--accent);
       transform: scale(1.01);
       background: rgba(10, 132, 255, 0.24);
     }
-    .dropzone h2 {
-      margin: 8px 0 4px;
-      font-size: 17px;
-      font-weight: 700;
-    }
-    .dropzone p {
-      margin: 0;
-      font-size: 13px;
-      color: var(--muted);
-    }
+    .dropzone h2 { margin: 6px 0 4px; font-size: 16px; font-weight: 700; }
+    .dropzone p { margin: 0; font-size: 12.5px; color: var(--muted); }
 
-    .btn-row {
-      display: flex;
-      gap: 10px;
-      flex-wrap: wrap;
-      margin-top: 14px;
-    }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 
     button, .btn {
       appearance: none;
       border: none;
       border-radius: 13px;
-      padding: 11px 16px;
+      padding: 11px 14px;
       font-size: 14px;
       font-weight: 600;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 7px;
-      transition: opacity 0.15s ease, transform 0.1s ease;
+      gap: 6px;
       text-decoration: none;
     }
     button:active, .btn:active { transform: scale(0.98); }
@@ -197,7 +163,6 @@
     .btn-primary { background: var(--accent); color: #fff; }
     .btn-soft { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); }
     .btn-green { background: var(--green); color: #052e16; }
-    .btn-danger { background: rgba(255, 69, 58, 0.15); color: var(--red); }
     .btn-sm { padding: 7px 12px; font-size: 12.5px; border-radius: 10px; }
     .grow { flex: 1; }
 
@@ -207,59 +172,20 @@
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 12px 14px;
+      padding: 11px 13px;
       font-size: 15px;
       font-family: inherit;
       outline: none;
     }
-    input[type="text"]:focus, textarea:focus {
-      border-color: var(--accent);
-    }
+    input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
 
-    /* Transfer queue & progress */
-    .progress-list {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      margin-top: 14px;
-    }
+    .progress-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+    .progress-item { background: var(--surface-2); border-radius: 14px; padding: 10px 12px; font-size: 13px; }
+    .progress-head { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+    .bar { height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.25); overflow: hidden; }
+    .bar > span { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, #0a84ff, #38bdf8); transition: width 0.12s linear; }
 
-    .progress-item {
-      background: var(--surface-2);
-      border-radius: 14px;
-      padding: 10px 12px;
-      font-size: 13px;
-    }
-
-    .progress-head {
-      display: flex;
-      justify-content: space-between;
-      gap: 10px;
-      margin-bottom: 6px;
-    }
-
-    .bar {
-      height: 6px;
-      border-radius: 999px;
-      background: rgba(148, 163, 184, 0.25);
-      overflow: hidden;
-    }
-
-    .bar > span {
-      display: block;
-      height: 100%;
-      width: 0%;
-      background: linear-gradient(90deg, #0a84ff, #38bdf8);
-      transition: width 0.12s linear;
-    }
-
-    /* Item list */
-    .item-list {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
+    .item-list { display: flex; flex-direction: column; gap: 10px; }
     .item-card {
       background: var(--surface-2);
       border: 1px solid var(--border);
@@ -269,52 +195,17 @@
       flex-direction: column;
       gap: 10px;
     }
+    .item-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    .item-name { font-weight: 600; font-size: 14.5px; word-break: break-word; }
+    .item-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
 
-    .item-top {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 10px;
-    }
-
-    .item-name {
-      font-weight: 600;
-      font-size: 14.5px;
-      word-break: break-word;
-    }
-
-    .item-meta {
-      font-size: 12px;
-      color: var(--muted);
-      margin-top: 2px;
-    }
-
-    .badge {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 3px 8px;
-      border-radius: 999px;
-      white-space: nowrap;
-    }
+    .badge { font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; white-space: nowrap; }
     .badge-in { background: rgba(48, 209, 88, 0.16); color: var(--green); }
     .badge-out { background: var(--accent-soft); color: var(--accent); }
+    .badge-guest { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
 
-    .preview-img {
-      max-height: 220px;
-      max-width: 100%;
-      border-radius: 12px;
-      object-fit: cover;
-      background: rgba(0, 0, 0, 0.15);
-    }
-
-    .text-box {
-      background: rgba(0, 0, 0, 0.14);
-      padding: 10px 12px;
-      border-radius: 12px;
-      white-space: pre-wrap;
-      word-break: break-word;
-      font-size: 14px;
-    }
+    .preview-img { max-height: 220px; max-width: 100%; border-radius: 12px; object-fit: cover; background: rgba(0, 0, 0, 0.15); }
+    .text-box { background: rgba(0, 0, 0, 0.14); padding: 10px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; font-size: 14px; }
 
     .toast {
       position: fixed;
@@ -337,27 +228,8 @@
     }
     .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
-    details summary {
-      cursor: pointer;
-      font-weight: 600;
-      font-size: 14px;
-      list-style: none;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
+    details summary { cursor: pointer; font-weight: 600; font-size: 14px; list-style: none; display: flex; align-items: center; justify-content: space-between; }
     details summary::-webkit-details-marker { display: none; }
-
-    .guide-steps {
-      margin: 12px 0 0;
-      padding-left: 18px;
-      color: var(--muted);
-      font-size: 13px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
     .hidden { display: none !important; }
   </style>
 </head>
@@ -374,113 +246,78 @@
         </div>
         <div>
           <h1>灵犀隔空</h1>
-          <small id="subtitle">无需安装 App · 局域网直连安卓</small>
+          <small id="subtitle">局域网免扫码直连 · 打开即可互传</small>
         </div>
       </div>
-      <div class="pill" id="connPill">
-        <span class="dot" id="connDot"></span>
-        <span id="connText">检查连接</span>
+      <div class="pill">
+        <span class="dot warn" id="connDot"></span>
+        <span id="connText">正在连接</span>
       </div>
     </header>
 
-    <!-- Pairing View -->
-    <section id="pairView" class="card hidden">
-      <div class="card-title">首次配对 · 登记为永久联络人</div>
-      <p class="muted" style="margin-top:0;">
-        只需配对一次，这台设备就会登记进安卓端的「我的联络人」。以后打开本页或直接通过系统快捷指令即可自动直连、免确认互传，无需再切换 AirDrop「所有人」。
-      </p>
-      <div style="display:flex;flex-direction:column;gap:12px;margin-top:14px;">
-        <div>
-          <label class="muted" style="display:block;margin-bottom:6px;">给本设备起个名字（安卓端可见）</label>
-          <input id="deviceNameInput" type="text" placeholder="例如：我的 iPhone / 我的 MacBook" />
-        </div>
-        <div>
-          <label class="muted" style="display:block;margin-bottom:6px;">安卓端 6 位一次性配对码</label>
-          <input id="pairCodeInput" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位数字配对码" class="mono" style="letter-spacing:0.25em;font-size:18px;font-weight:700;" />
-        </div>
-        <button id="pairSubmitBtn" class="btn-primary" style="width:100%;padding:13px;">确认登记为联络人</button>
+    <!-- Main Transfer UI (always visible immediately, zero QR/PIN barrier!) -->
+    <section class="card">
+      <div class="card-title">
+        <span>发送给 <span id="androidNameLabel">安卓设备</span></span>
+        <span class="badge badge-guest" id="trustBadge">局域网直连（传完可加联络人）</span>
+      </div>
+
+      <div id="dropzone" class="dropzone" tabindex="0" role="button">
+        <div style="font-size:28px;">⚡</div>
+        <h2>点击选择照片、视频或任意文件</h2>
+        <p>无需扫码配对 · 原图不压缩 · Mac 支持直接拖入文件或按 ⌘V 粘贴截图</p>
+        <input id="fileInput" type="file" multiple class="hidden" />
+      </div>
+
+      <div class="btn-row">
+        <button id="pickMediaBtn" class="btn-primary grow">🖼️ 媒体（照片/视频）</button>
+        <button id="pickFileBtn" class="btn-soft grow">📁 任意文件</button>
+        <button id="pasteSendBtn" class="btn-soft">📋 发剪贴板</button>
+      </div>
+
+      <div id="uploadProgressList" class="progress-list"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-title">发送文字 / 链接</div>
+      <textarea id="textInput" rows="2" placeholder="输入或粘贴文字、网址、验证码，发送到安卓并自动写入安卓剪贴板..."></textarea>
+      <div class="btn-row">
+        <button id="sendTextBtn" class="btn-primary grow">发送文字到安卓</button>
       </div>
     </section>
 
-    <!-- Main Transfer View -->
-    <main id="mainView" class="hidden" style="display:flex;flex-direction:column;gap:16px;">
-      <!-- Send Files -->
-      <section class="card">
-        <div class="card-title">
-          <span>发送给 <span id="androidNameLabel">我的安卓</span></span>
-          <span class="badge badge-in" id="autoAcceptBadge">免确认直达</span>
-        </div>
+    <section class="card">
+      <div class="card-title">
+        <span>来自安卓的文件与消息</span>
+        <button id="refreshBtn" class="btn-soft btn-sm">刷新</button>
+      </div>
+      <div id="inboxList" class="item-list">
+        <p class="muted" style="margin:4px 0;">已在安卓首页的「当前网络附近设备」上线！现在可以直接在安卓选媒体/文件发给本机，这里会实时收到。</p>
+      </div>
+    </section>
 
-        <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="选择或拖拽文件发送">
-          <div style="font-size:30px;">⚡</div>
-          <h2 id="dropTitle">点击选择原图、视频或任意文件</h2>
-          <p id="dropHint">支持多选原图不压缩 · Mac 支持直接拖入文件或 ⌘V 粘贴截图/文字</p>
-          <input id="fileInput" type="file" multiple class="hidden" />
-        </div>
-
-        <div class="btn-row">
-          <button id="pickPhotoBtn" class="btn-primary grow">选择照片 / 视频</button>
-          <button id="pickAnyBtn" class="btn-soft grow">选择任意文件</button>
-          <button id="pasteSendBtn" class="btn-soft">粘贴剪贴板发送</button>
-        </div>
-
-        <div id="uploadProgressList" class="progress-list"></div>
-      </section>
-
-      <!-- Send Text / Link -->
-      <section class="card">
-        <div class="card-title">快速发送文字 / 链接</div>
-        <textarea id="textInput" rows="2" placeholder="输入或粘贴文字、网址、验证码，发送到安卓并自动写入安卓剪贴板..."></textarea>
-        <div class="btn-row">
-          <button id="sendTextBtn" class="btn-primary grow">发送文字到安卓</button>
-        </div>
-      </section>
-
-      <!-- Inbox from Android -->
-      <section class="card">
-        <div class="card-title">
-          <span>来自安卓的文件与消息</span>
-          <button id="refreshBtn" class="btn-soft btn-sm">刷新</button>
-        </div>
-        <div id="inboxList" class="item-list">
-          <p class="muted" style="margin:4px 0;">暂无待接收项目。在安卓相册或文件里点「分享 → 灵犀隔空」，这里会实时弹出。</p>
-        </div>
-      </section>
-
-      <!-- Native Shortcuts / Zero-friction tips -->
-      <section class="card">
-        <details>
-          <summary>
-            <span>🚀 进阶：配置免打开网页直传（桌面图标 / 快捷指令 / Mac 访达）</span>
-            <span class="muted">展开</span>
-          </summary>
-          <div style="margin-top:12px;">
-            <p class="muted" style="margin:0 0 8px;">
-              <strong>1. 添加到主屏幕 / 程序坞（强烈推荐）：</strong><br />
-              • <strong>iPhone Safari</strong>：点底部分享按钮 →「添加到主屏幕」，桌面即出现独立图标，秒开秒连。<br />
-              • <strong>macOS Safari</strong>：顶部菜单「文件 → 添加到程序坞」，直接驻留 Mac 程序坞。
-            </p>
-            <p class="muted" style="margin:10px 0 8px;">
-              <strong>2. 接入 iOS / macOS 系统分享菜单（真 AirDrop 体验）：</strong><br />
-              在系统自带「快捷指令」App 新建一条指令，勾选「在共享表单中显示（接收图像、媒体、文件）」，添加一个动作「获取 URL 内容」：
-            </p>
-            <ol class="guide-steps">
-              <li>URL 填入下方你的专属直传接口（含已登记联络人凭证）</li>
-              <li>方法选 <strong>POST</strong>，请求体选 <strong>文件</strong>，变量选「快捷指令输入」</li>
-              <li>在标头添加 <span class="mono">X-File-Name</span> = 快捷指令输入的「名称」</li>
-            </ol>
-            <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
-              <input id="shortcutUrlBox" type="text" readonly class="mono" style="font-size:12px;" />
-              <button id="copyShortcutBtn" class="btn-soft btn-sm" style="white-space:nowrap;">复制链接</button>
-            </div>
-            <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-              <span class="muted" id="deviceInfoFooter"></span>
-              <button id="unpairBtn" class="btn-danger btn-sm">重置本机配对</button>
-            </div>
+    <section class="card">
+      <details>
+        <summary>
+          <span>⚙️ 本机名称与快捷方式（添加到桌面 / 快捷指令）</span>
+          <span class="muted">展开</span>
+        </summary>
+        <div style="margin-top:12px;display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;gap:8px;">
+            <input id="myNameInput" type="text" placeholder="修改在安卓端显示的本机名称" />
+            <button id="saveNameBtn" class="btn-soft btn-sm" style="white-space:nowrap;">保存名称</button>
           </div>
-        </details>
-      </section>
-    </main>
+          <p class="muted" style="margin:0;">
+            • <strong>iPhone</strong>：点 Safari 底部分享 →「添加到主屏幕」，以后点图标即秒连。<br />
+            • <strong>macOS</strong>：点 Safari 菜单「文件 → 添加到程序坞」，或在 Mac 运行 <span class="mono">python3 macos/airbridge_mac.py</span> 实现免开浏览器自动发现。
+          </p>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="shortcutUrlBox" type="text" readonly class="mono" style="font-size:12px;" />
+            <button id="copyShortcutBtn" class="btn-soft btn-sm" style="white-space:nowrap;">复制快捷指令链接</button>
+          </div>
+        </div>
+      </details>
+    </section>
   </div>
 
   <div id="toast" class="toast"></div>
@@ -488,24 +325,27 @@
   <script>
     (() => {
       const TOKEN_KEY = 'airbridge_contact_token_v1';
-      const META_KEY = 'airbridge_meta_v1';
-
+      const NAME_KEY = 'airbridge_device_name_v1';
       const $ = (id) => document.getElementById(id);
-      const isMac = /Macintosh|MacIntel|MacPPC|Mac68K/i.test(navigator.userAgent);
-      const isIPhone = /iPhone/i.test(navigator.userAgent);
-      const isIPad = /iPad/i.test(navigator.userAgent) || (isMac && navigator.maxTouchPoints > 1);
 
-      function detectPlatformInfo() {
+      const ua = navigator.userAgent || '';
+      const isMac = /Macintosh|MacIntel|MacPPC|Mac68K/i.test(ua);
+      const isIPhone = /iPhone/i.test(ua);
+      const isIPad = /iPad/i.test(ua) || (isMac && navigator.maxTouchPoints > 1);
+
+      function detectPlatform() {
         if (isIPhone) return { defaultName: '我的 iPhone', model: 'iPhone · Safari' };
         if (isIPad) return { defaultName: '我的 iPad', model: 'iPad · Safari' };
         if (isMac) return { defaultName: '我的 Mac', model: 'macOS · Browser' };
         return { defaultName: '我的设备', model: 'Web Client' };
       }
 
-      const platform = detectPlatformInfo();
+      const platform = detectPlatform();
       let token = localStorage.getItem(TOKEN_KEY) || readCookie('ab_token') || '';
+      let deviceName = localStorage.getItem(NAME_KEY) || platform.defaultName;
       let eventSource = null;
-      let statusData = null;
+
+      $('myNameInput').value = deviceName;
 
       function readCookie(name) {
         const m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]*)'));
@@ -518,12 +358,6 @@
         document.cookie = `ab_token=${encodeURIComponent(t)}; path=/; max-age=315360000; SameSite=Lax`;
       }
 
-      function clearToken() {
-        token = '';
-        localStorage.removeItem(TOKEN_KEY);
-        document.cookie = 'ab_token=; path=/; max-age=0';
-      }
-
       function toast(msg) {
         const el = $('toast');
         el.textContent = msg;
@@ -533,9 +367,19 @@
       }
 
       function setConnection(state, text) {
-        const dot = $('connDot');
-        dot.className = 'dot' + (state === 'online' ? ' online' : state === 'warn' ? ' warn' : '');
+        $('connDot').className = 'dot' + (state === 'online' ? ' online' : state === 'warn' ? ' warn' : '');
         $('connText').textContent = text;
+      }
+
+      function updateTrustUi(isTrusted, autoAccept) {
+        const badge = $('trustBadge');
+        if (isTrusted) {
+          badge.className = 'badge badge-in';
+          badge.textContent = autoAccept ? '已登记联络人 · 免确认直达' : '已登记联络人';
+        } else {
+          badge.className = 'badge badge-guest';
+          badge.textContent = '局域网直连（传完可加联络人）';
+        }
       }
 
       function formatBytes(bytes) {
@@ -548,83 +392,62 @@
       }
 
       function formatTime(ms) {
-        const d = new Date(ms);
-        return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       }
 
-      function showView(name) {
-        $('pairView').classList.toggle('hidden', name !== 'pair');
-        $('mainView').classList.toggle('hidden', name !== 'main');
+      function escapeHtml(str) {
+        return String(str).replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+        }[c]));
       }
 
-      // Parse URL params for automatic QR pairing
-      const params = new URLSearchParams(window.location.search);
-      const urlCode = params.get('code');
-      const fallbackIp = params.get('ip');
-      if (fallbackIp) {
-        localStorage.setItem(META_KEY, JSON.stringify({ lastIp: fallbackIp }));
-      }
-      $('deviceNameInput').value = platform.defaultName;
-      if (urlCode) {
-        $('pairCodeInput').value = urlCode;
-      }
-
-      async function completePairing() {
-        const code = $('pairCodeInput').value.trim();
-        const deviceName = $('deviceNameInput').value.trim() || platform.defaultName;
-        if (code.length < 6) {
-          toast('请输入安卓端显示的 6 位配对码');
-          return;
-        }
-        $('pairSubmitBtn').disabled = true;
-        $('pairSubmitBtn').textContent = '正在登记联络人...';
+      async function checkInGuestOrContact() {
+        setConnection('warn', '正在连入...');
         try {
-          const res = await fetch('/api/pair/complete', {
+          const res = await fetch('/api/guest/hello', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { 'X-Contact-Token': token } : {})
+            },
             body: JSON.stringify({
-              code,
               deviceName,
               deviceModel: platform.model
             })
           });
           const data = await res.json();
           if (!res.ok || !data.ok) {
-            toast(data.error || '配对失败，请刷新安卓端二维码重试');
-            return;
+            setConnection('warn', '连接重试中');
+            return false;
           }
           saveToken(data.token);
-          // Clean ?code= from address bar so bookmarking/PWA saves clean root URL
-          if (window.history && window.history.replaceState) {
-            window.history.replaceState({}, '', '/');
-          }
-          toast('已永久登记为联络人！以后打开即直连');
-          await bootAuthenticated();
+          $('androidNameLabel').textContent = data.androidName || '安卓设备';
+          $('subtitle').textContent = `${data.contactName} ↔ ${data.androidName}`;
+          updateTrustUi(data.isTrusted, data.autoAccept);
+          $('shortcutUrlBox').value = data.shortcutUploadUrl || `${location.origin}/api/quick-upload?token=${encodeURIComponent(token)}`;
+          await fetchStatus();
+          connectSse();
+          return true;
         } catch (e) {
-          toast('连接安卓失败，请确认在同一 Wi-Fi 或热点下');
-        } finally {
-          $('pairSubmitBtn').disabled = false;
-          $('pairSubmitBtn').textContent = '确认登记为联络人';
+          setConnection('warn', '未连上安卓');
+          toast('无法连接安卓端，请确认在同一 Wi-Fi 或热点下');
+          return false;
         }
       }
 
       async function fetchStatus() {
+        if (!token) return false;
         const res = await fetch('/api/status', {
           headers: { 'X-Contact-Token': token }
         });
         if (res.status === 401) {
-          clearToken();
-          showView('pair');
-          setConnection('warn', '需要配对');
-          return false;
+          return checkInGuestOrContact();
         }
         const data = await res.json();
-        statusData = data;
-        $('androidNameLabel').textContent = data.androidName || '我的安卓';
-        $('subtitle').textContent = `已登记联络人：${data.contact.name} ↔ ${data.androidName}`;
-        $('autoAcceptBadge').textContent = data.contact.autoAccept ? '免确认直达' : '需安卓确认';
+        $('androidNameLabel').textContent = data.androidName || '安卓设备';
+        $('subtitle').textContent = `${data.contact.name} ↔ ${data.androidName}`;
+        updateTrustUi(data.contact.isTrusted, data.contact.autoAccept);
         $('shortcutUrlBox').value = data.contact.shortcutUploadUrl || `${location.origin}/api/quick-upload?token=${encodeURIComponent(token)}`;
-        $('deviceInfoFooter').textContent = `固定地址：${data.mdnsUrl} ${data.ipUrl ? '· 备用 IP：' + data.ipUrl : ''}`;
         renderInbox(data.items || []);
         return true;
       }
@@ -641,21 +464,21 @@
             const msg = JSON.parse(ev.data);
             if (msg.type === 'connected') {
               setConnection('online', '已直连安卓');
+              updateTrustUi(!!msg.isTrusted, !!msg.isTrusted);
             } else if (msg.type === 'new_item') {
               toast(`收到来自安卓的新项目：${msg.item.kind === 'TEXT' ? '文本消息' : msg.item.fileName}`);
               fetchStatus();
+            } else if (msg.type === 'promoted') {
+              updateTrustUi(true, true);
+              toast('安卓端已将本机登记为联络人！以后免确认自动收发');
+              fetchStatus();
             } else if (msg.type === 'revoked') {
-              toast('安卓端已解除本设备绑定');
-              clearToken();
-              eventSource.close();
-              showView('pair');
-              setConnection('warn', '已解绑');
+              updateTrustUi(false, false);
+              toast('安卓端已移出联络人，当前为普通局域网直连');
             }
           } catch (_) {}
         };
-        eventSource.onerror = () => {
-          setConnection('warn', '重连中...');
-        };
+        eventSource.onerror = () => setConnection('warn', '重连中...');
       }
 
       function renderInbox(items) {
@@ -664,7 +487,7 @@
         const sentToAndroid = items.filter((i) => i.direction === 'INCOMING').slice(0, 6);
 
         if (outgoingFromAndroid.length === 0 && sentToAndroid.length === 0) {
-          container.innerHTML = '<p class="muted" style="margin:4px 0;">暂无传输记录。在安卓相册/文件点「分享 → 灵犀隔空」，这里会立刻收到。</p>';
+          container.innerHTML = '<p class="muted" style="margin:4px 0;">已在安卓首页的「当前网络附近设备」上线！现在可以直接在安卓选媒体/文件发给本机，这里会实时弹出。</p>';
           return;
         }
 
@@ -676,11 +499,10 @@
 
           const top = document.createElement('div');
           top.className = 'item-top';
-
           const info = document.createElement('div');
           info.innerHTML = `
             <div class="item-name">${escapeHtml(item.kind === 'TEXT' ? '来自安卓的文本' : item.fileName)}</div>
-            <div class="item-meta">${formatBytes(item.sizeBytes)} · ${formatTime(item.createdAt)} ${item.downloadedByPeer ? '· 已保存' : '· 新项目'}</div>
+            <div class="item-meta">${formatBytes(item.sizeBytes)} · ${formatTime(item.createdAt)} ${item.downloadedByPeer ? '· 已保存' : '· 新收到'}</div>
           `;
           const badge = document.createElement('span');
           badge.className = 'badge badge-out';
@@ -743,7 +565,6 @@
 
             card.appendChild(row);
           }
-
           container.appendChild(card);
         });
 
@@ -792,7 +613,6 @@
           }
         } catch (err) {
           if (err && err.name !== 'AbortError') {
-            toast('调用系统相册分享失败，已改用直接下载');
             location.href = url;
           }
         } finally {
@@ -811,7 +631,7 @@
       async function uploadFiles(fileList) {
         const files = Array.from(fileList || []);
         if (!files.length) return;
-
+        if (!token) await checkInGuestOrContact();
         for (const file of files) {
           await uploadSingleFile(file);
         }
@@ -827,7 +647,7 @@
           el.innerHTML = `
             <div class="progress-head">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(safeName)}</span>
-              <span class="pct mono">0%</span>
+              <span class="pct mono">等待接收...</span>
             </div>
             <div class="bar"><span></span></div>
           `;
@@ -872,7 +692,7 @@
           xhr.onerror = () => {
             barEl.style.background = 'var(--red)';
             pctEl.textContent = '网络断开';
-            toast('发送中断，请确认安卓端在局域网内');
+            toast('发送中断，请确认在同一局域网内');
             resolve();
           };
 
@@ -886,6 +706,7 @@
           toast('请先输入或粘贴文字');
           return;
         }
+        if (!token) await checkInGuestOrContact();
         try {
           const res = await fetch('/api/text', {
             method: 'POST',
@@ -901,7 +722,7 @@
             return;
           }
           $('textInput').value = '';
-          toast('已发送到安卓并自动写入剪贴板');
+          toast('已发送到安卓');
           fetchStatus();
         } catch (_) {
           toast('网络异常，无法连接安卓');
@@ -921,58 +742,29 @@
         ta.remove();
       }
 
-      function escapeHtml(str) {
-        return String(str).replace(/[&<>"']/g, (c) => ({
-          '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-        }[c]));
-      }
-
-      async function bootAuthenticated() {
-        showView('main');
-        const ok = await fetchStatus();
-        if (ok) {
-          connectSse();
-        }
-      }
-
-      // Wire events
-      $('pairSubmitBtn').onclick = completePairing;
-      $('pairCodeInput').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') completePairing();
-      });
-
       const dz = $('dropzone');
       const fileInput = $('fileInput');
       dz.onclick = () => { fileInput.accept = '*/*'; fileInput.click(); };
-      $('pickPhotoBtn').onclick = () => { fileInput.accept = 'image/*,video/*'; fileInput.click(); };
-      $('pickAnyBtn').onclick = () => { fileInput.accept = '*/*'; fileInput.click(); };
+      $('pickMediaBtn').onclick = () => { fileInput.accept = 'image/*,video/*'; fileInput.click(); };
+      $('pickFileBtn').onclick = () => { fileInput.accept = '*/*'; fileInput.click(); };
       fileInput.onchange = () => {
         uploadFiles(fileInput.files);
         fileInput.value = '';
       };
 
-      // Drag and Drop (especially awesome on macOS!)
       ['dragenter', 'dragover'].forEach((ev) => {
-        window.addEventListener(ev, (e) => {
-          e.preventDefault();
-          dz.classList.add('dragover');
-        });
+        window.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('dragover'); });
       });
       ['dragleave', 'drop'].forEach((ev) => {
-        window.addEventListener(ev, (e) => {
-          e.preventDefault();
-          dz.classList.remove('dragover');
-        });
+        window.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('dragover'); });
       });
       window.addEventListener('drop', (e) => {
-        if (token && e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
           uploadFiles(e.dataTransfer.files);
         }
       });
 
-      // Global Cmd+V / Ctrl+V paste images or files on macOS!
       window.addEventListener('paste', (e) => {
-        if (!token) return;
         const activeTag = (document.activeElement && document.activeElement.tagName) || '';
         const items = e.clipboardData && e.clipboardData.items;
         if (!items) return;
@@ -1000,14 +792,11 @@
         try {
           if (navigator.clipboard && navigator.clipboard.readText) {
             const txt = await navigator.clipboard.readText();
-            if (txt && txt.trim()) {
-              sendText(txt);
-              return;
-            }
+            if (txt && txt.trim()) { sendText(txt); return; }
           }
-          toast('请直接按 ⌘V 或在下方输入框粘贴文字');
+          toast('请直接按 ⌘V 或在下方输入框粘贴');
         } catch (_) {
-          toast('浏览器未授予读取剪贴板权限，请直接在下方粘贴');
+          toast('请在下方输入框粘贴文字后发送');
         }
       };
 
@@ -1015,27 +804,19 @@
       $('refreshBtn').onclick = () => { fetchStatus(); toast('已刷新'); };
       $('copyShortcutBtn').onclick = async () => {
         await copyText($('shortcutUrlBox').value);
-        toast('已复制专属直传 URL');
+        toast('已复制快捷指令直传链接');
       };
-      $('unpairBtn').onclick = () => {
-        clearToken();
-        if (eventSource) eventSource.close();
-        showView('pair');
-        setConnection('warn', '已重置');
+      $('saveNameBtn').onclick = () => {
+        const val = $('myNameInput').value.trim();
+        if (!val) return;
+        deviceName = val;
+        localStorage.setItem(NAME_KEY, val);
+        checkInGuestOrContact();
+        toast('已更新本机显示名称');
       };
 
-      // Boot
-      if (urlCode) {
-        showView('pair');
-        setConnection('warn', '等待配对');
-        // Auto-submit when scanned via QR code for instant zero-friction pairing!
-        completePairing();
-      } else if (token) {
-        bootAuthenticated();
-      } else {
-        showView('pair');
-        setConnection('warn', '未配对');
-      }
+      // Boot immediately into LAN session (zero QR / zero PIN!)
+      checkInGuestOrContact();
     })();
   </script>
 </body>

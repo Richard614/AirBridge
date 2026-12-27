@@ -5,7 +5,10 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.airbridge.app.model.AppSettings
 import com.airbridge.app.model.IncomingApprovalRequest
+import com.airbridge.app.model.NearbyPeer
+import com.airbridge.app.model.NearbyPeerKind
 import com.airbridge.app.model.PairingSession
+import com.airbridge.app.model.PostTransferContactPrompt
 import com.airbridge.app.model.ServerRuntimeState
 import com.airbridge.app.model.TransferDirection
 import com.airbridge.app.model.TransferItem
@@ -30,6 +33,18 @@ import java.util.concurrent.ConcurrentHashMap
 
 class ContactRepository(private val context: Context) {
 
+    data class ActivePeerIdentity(
+        val id: String,
+        val name: String,
+        val deviceModel: String,
+        val token: String,
+        val ip: String?,
+        val port: Int?,
+        val kind: NearbyPeerKind,
+        val isTrusted: Boolean,
+        val autoAccept: Boolean
+    )
+
     private val stateFile = File(context.filesDir, "airbridge_state.json")
     val outboxDir: File = File(context.filesDir, "outbox").apply { mkdirs() }
     private val secureRandom = SecureRandom()
@@ -39,6 +54,9 @@ class ContactRepository(private val context: Context) {
 
     private val _contacts = MutableStateFlow<List<TrustedContact>>(emptyList())
     val contacts: StateFlow<List<TrustedContact>> = _contacts.asStateFlow()
+
+    private val _nearbyPeers = MutableStateFlow<List<NearbyPeer>>(emptyList())
+    val nearbyPeers: StateFlow<List<NearbyPeer>> = _nearbyPeers.asStateFlow()
 
     private val _transfers = MutableStateFlow<List<TransferItem>>(emptyList())
     val transfers: StateFlow<List<TransferItem>> = _transfers.asStateFlow()
@@ -52,7 +70,13 @@ class ContactRepository(private val context: Context) {
     private val _pendingApprovals = MutableStateFlow<List<IncomingApprovalRequest>>(emptyList())
     val pendingApprovals: StateFlow<List<IncomingApprovalRequest>> = _pendingApprovals.asStateFlow()
 
-    // Emits contactId (or "*" for all contacts) whenever SSE clients should receive a refresh event
+    private val _postTransferPrompt = MutableStateFlow<PostTransferContactPrompt?>(null)
+    val postTransferPrompt: StateFlow<PostTransferContactPrompt?> = _postTransferPrompt.asStateFlow()
+
+    // Ephemeral guest sessions (browser opened directly without QR scan!)
+    private val guestSessionsByToken = ConcurrentHashMap<String, NearbyPeer>()
+
+    // Emits peerId/contactId (or "*") whenever SSE clients should receive an event
     private val _sseEvents = MutableSharedFlow<Pair<String, String>>(extraBufferCapacity = 64)
     val sseEvents: SharedFlow<Pair<String, String>> = _sseEvents.asSharedFlow()
 
@@ -67,14 +91,267 @@ class ContactRepository(private val context: Context) {
         _runtimeState.update(transform)
     }
 
-    fun markContactOnline(contactId: String, online: Boolean) {
+    fun markContactOnline(peerId: String, online: Boolean) {
         _runtimeState.update { state ->
-            val next = if (online) state.onlineContactIds + contactId else state.onlineContactIds - contactId
+            val next = if (online) state.onlineContactIds + peerId else state.onlineContactIds - peerId
             state.copy(onlineContactIds = next)
         }
         if (online) {
-            touchContact(contactId)
+            touchContact(peerId)
         }
+    }
+
+    /**
+     * Zero-QR guest check-in: any iPhone/Mac on the LAN can open the page and immediately appear
+     * in Android's Nearby Devices list without scanning a QR code or entering a pairing PIN.
+     */
+    fun registerOrRefreshGuest(
+        existingToken: String?,
+        deviceName: String,
+        deviceModel: String,
+        remoteIp: String
+    ): ActivePeerIdentity {
+        // If already a permanent TrustedContact, return it directly!
+        findContactByToken(existingToken)?.let { c ->
+            updateContact(c.id) { it.copy(lastIp = remoteIp, lastSeenAt = System.currentTimeMillis()) }
+            upsertNearbyPeer(
+                NearbyPeer(
+                    id = c.id,
+                    name = c.name,
+                    deviceModel = c.deviceModel,
+                    ip = remoteIp,
+                    port = 0,
+                    kind = NearbyPeerKind.WEB_SESSION,
+                    token = c.token,
+                    isTrustedContact = true,
+                    contactId = c.id
+                )
+            )
+            return ActivePeerIdentity(
+                id = c.id,
+                name = c.name,
+                deviceModel = c.deviceModel,
+                token = c.token,
+                ip = remoteIp,
+                port = null,
+                kind = NearbyPeerKind.WEB_SESSION,
+                isTrusted = true,
+                autoAccept = c.autoAccept
+            )
+        }
+
+        val cleanName = deviceName.trim().ifBlank { "附近设备" }
+        val cleanModel = deviceModel.trim().ifBlank { "Apple Device" }
+
+        val existingGuest = existingToken?.let { guestSessionsByToken[it] }
+        val token = existingGuest?.token ?: generateToken()
+        val guestId = existingGuest?.id ?: "guest_${UUID.randomUUID().toString().take(8)}"
+
+        val peer = NearbyPeer(
+            id = guestId,
+            name = cleanName,
+            deviceModel = cleanModel,
+            ip = remoteIp,
+            port = 0,
+            kind = NearbyPeerKind.WEB_SESSION,
+            token = token,
+            isTrustedContact = false,
+            contactId = null,
+            lastSeenAt = System.currentTimeMillis()
+        )
+        guestSessionsByToken[token] = peer
+        upsertNearbyPeer(peer)
+
+        return ActivePeerIdentity(
+            id = peer.id,
+            name = peer.name,
+            deviceModel = peer.deviceModel,
+            token = token,
+            ip = remoteIp,
+            port = null,
+            kind = NearbyPeerKind.WEB_SESSION,
+            isTrusted = false,
+            autoAccept = false
+        )
+    }
+
+    fun resolveIdentityByToken(token: String?): ActivePeerIdentity? {
+        if (token.isNullOrBlank()) return null
+        findContactByToken(token)?.let { c ->
+            return ActivePeerIdentity(
+                id = c.id,
+                name = c.name,
+                deviceModel = c.deviceModel,
+                token = c.token,
+                ip = c.lastIp,
+                port = c.peerPort,
+                kind = c.peerKind,
+                isTrusted = true,
+                autoAccept = c.autoAccept
+            )
+        }
+        guestSessionsByToken[token]?.let { g ->
+            return ActivePeerIdentity(
+                id = g.id,
+                name = g.name,
+                deviceModel = g.deviceModel,
+                token = token,
+                ip = g.ip,
+                port = g.port.takeIf { it > 0 },
+                kind = g.kind,
+                isTrusted = false,
+                autoAccept = false
+            )
+        }
+        return null
+    }
+
+    fun upsertNearbyPeer(peer: NearbyPeer) {
+        _nearbyPeers.update { list ->
+            val now = System.currentTimeMillis()
+            val updatedPeer = peer.copy(lastSeenAt = now)
+            // Prefer stronger peer kind on same IP (MAC_AGENT or WEB_SESSION replaces passive APPLE_MDNS)
+            val filtered = list.filterNot { existing ->
+                existing.id == peer.id ||
+                    (existing.ip == peer.ip && existing.kind == NearbyPeerKind.APPLE_MDNS && peer.kind != NearbyPeerKind.APPLE_MDNS)
+            }
+            // Don't let passive APPLE_MDNS overwrite an active MAC_AGENT or WEB_SESSION on the same IP
+            if (peer.kind == NearbyPeerKind.APPLE_MDNS &&
+                filtered.any { it.ip == peer.ip && it.kind != NearbyPeerKind.APPLE_MDNS }
+            ) {
+                filtered
+            } else {
+                (listOf(updatedPeer) + filtered).sortedByDescending {
+                    when (it.kind) {
+                        NearbyPeerKind.MAC_AGENT -> 3
+                        NearbyPeerKind.WEB_SESSION -> 2
+                        NearbyPeerKind.APPLE_MDNS -> 1
+                    }
+                }
+            }
+        }
+    }
+
+    fun pruneStaleNearbyPeers(maxAgeMs: Long) {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        val onlineIds = _runtimeState.value.onlineContactIds
+        _nearbyPeers.update { list ->
+            list.filter { peer ->
+                peer.lastSeenAt >= cutoff || onlineIds.contains(peer.id)
+            }
+        }
+    }
+
+    fun findContactByPeerIdOrIp(peerId: String, ip: String): TrustedContact? {
+        return _contacts.value.firstOrNull {
+            it.id == peerId || it.token == peerId || (!it.lastIp.isNullOrBlank() && it.lastIp == ip)
+        }
+    }
+
+    /**
+     * Prompts the user after completing a transfer with an untrusted/nearby device
+     * to optionally save it as a permanent Trusted Contact.
+     */
+    fun offerAddContactAfterTransfer(prompt: PostTransferContactPrompt) {
+        val alreadyTrusted = _contacts.value.any {
+            it.id == prompt.peerId || it.token == prompt.token ||
+                (!prompt.ip.isNullOrBlank() && it.lastIp == prompt.ip && it.name == prompt.peerName)
+        }
+        if (!alreadyTrusted) {
+            _postTransferPrompt.value = prompt
+        }
+    }
+
+    fun dismissPostTransferPrompt() {
+        _postTransferPrompt.value = null
+    }
+
+    fun promoteToTrustedContact(
+        peerId: String,
+        name: String,
+        deviceModel: String,
+        token: String?,
+        ip: String?,
+        port: Int?,
+        peerKind: NearbyPeerKind
+    ): TrustedContact {
+        val cleanName = name.trim().ifBlank { "我的设备" }
+        val finalToken = token?.takeIf { it.isNotBlank() } ?: generateToken()
+        val now = System.currentTimeMillis()
+
+        val contact = synchronized(lock) {
+            val existing = _contacts.value.firstOrNull {
+                it.token == finalToken || it.id == peerId
+            }
+            val result = if (existing != null) {
+                existing.copy(
+                    name = cleanName,
+                    deviceModel = deviceModel,
+                    lastIp = ip ?: existing.lastIp,
+                    peerPort = port ?: existing.peerPort,
+                    peerKind = peerKind,
+                    autoAccept = true,
+                    lastSeenAt = now
+                )
+            } else {
+                TrustedContact(
+                    id = peerId.ifBlank { UUID.randomUUID().toString() },
+                    name = cleanName,
+                    deviceModel = deviceModel,
+                    token = finalToken,
+                    lastIp = ip,
+                    peerPort = port,
+                    peerKind = peerKind,
+                    autoAccept = true,
+                    isDefaultTarget = _contacts.value.isEmpty(),
+                    createdAt = now,
+                    lastSeenAt = now
+                )
+            }
+
+            _contacts.update { list ->
+                if (existing != null) list.map { if (it.id == existing.id) result else it }
+                else list + result
+            }
+            // Also mark transfers from this peer as trusted
+            _transfers.update { list ->
+                list.map { t ->
+                    if (t.contactId == peerId || t.peerToken == finalToken) {
+                        t.copy(contactId = result.id, contactName = result.name, isFromTrustedContact = true)
+                    } else t
+                }
+            }
+            saveToDisk()
+            result
+        }
+
+        // Remove from ephemeral guest map and update nearby peer badge
+        guestSessionsByToken.remove(finalToken)
+        _nearbyPeers.update { list ->
+            list.map { p ->
+                if (p.id == peerId || p.token == finalToken) {
+                    p.copy(
+                        id = contact.id,
+                        name = contact.name,
+                        token = contact.token,
+                        isTrustedContact = true,
+                        contactId = contact.id
+                    )
+                } else p
+            }
+        }
+        _postTransferPrompt.value = null
+
+        notifySse(
+            peerId,
+            JSONObject()
+                .put("type", "promoted")
+                .put("contactId", contact.id)
+                .put("contactName", contact.name)
+                .put("autoAccept", true)
+                .toString()
+        )
+        return contact
     }
 
     fun startPairingSession(): PairingSession {
@@ -88,29 +365,23 @@ class ContactRepository(private val context: Context) {
         _pairingSession.value = null
     }
 
-    fun completePairing(code: String, deviceName: String, deviceModel: String): TrustedContact? {
+    fun completePairing(code: String, deviceName: String, deviceModel: String, remoteIp: String? = null): TrustedContact? {
         synchronized(lock) {
             val current = _pairingSession.value ?: return null
             if (current.isExpired() || current.code != code.trim()) {
                 return null
             }
-            val cleanName = deviceName.trim().ifBlank { "我的 iPhone" }
-            val cleanModel = deviceModel.trim().ifBlank { "iPhone · Safari" }
-
-            // Reuse existing contact if same name & model to avoid duplicate entries on re-pair
-            val existing = _contacts.value.firstOrNull {
-                it.name.equals(cleanName, ignoreCase = true)
-            }
-
-            val tokenBytes = ByteArray(24)
-            secureRandom.nextBytes(tokenBytes)
-            val token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes)
+            val cleanName = deviceName.trim().ifBlank { "我的设备" }
+            val cleanModel = deviceModel.trim().ifBlank { "Apple · Browser" }
+            val existing = _contacts.value.firstOrNull { it.name.equals(cleanName, ignoreCase = true) }
+            val token = generateToken()
             val now = System.currentTimeMillis()
 
             val contact = if (existing != null) {
                 existing.copy(
                     deviceModel = cleanModel,
                     token = token,
+                    lastIp = remoteIp ?: existing.lastIp,
                     lastSeenAt = now
                 )
             } else {
@@ -119,6 +390,7 @@ class ContactRepository(private val context: Context) {
                     name = cleanName,
                     deviceModel = cleanModel,
                     token = token,
+                    lastIp = remoteIp,
                     autoAccept = true,
                     isDefaultTarget = _contacts.value.isEmpty(),
                     createdAt = now,
@@ -127,13 +399,9 @@ class ContactRepository(private val context: Context) {
             }
 
             _contacts.update { list ->
-                if (existing != null) {
-                    list.map { if (it.id == existing.id) contact else it }
-                } else {
-                    list + contact
-                }
+                if (existing != null) list.map { if (it.id == existing.id) contact else it }
+                else list + contact
             }
-            // Keep pairing session cleared after successful pair so code is one-time
             _pairingSession.value = null
             saveToDisk()
             return contact
@@ -148,10 +416,16 @@ class ContactRepository(private val context: Context) {
     fun touchContact(contactId: String) {
         synchronized(lock) {
             val now = System.currentTimeMillis()
+            var changed = false
             _contacts.update { list ->
-                list.map { if (it.id == contactId) it.copy(lastSeenAt = now) else it }
+                list.map {
+                    if (it.id == contactId) {
+                        changed = true
+                        it.copy(lastSeenAt = now)
+                    } else it
+                }
             }
-            saveToDisk()
+            if (changed) saveToDisk()
         }
     }
 
@@ -185,6 +459,9 @@ class ContactRepository(private val context: Context) {
             markContactOnline(contactId, false)
             saveToDisk()
         }
+        _nearbyPeers.update { list ->
+            list.map { if (it.contactId == contactId || it.id == contactId) it.copy(isTrustedContact = false, contactId = null) else it }
+        }
         notifySse(contactId, JSONObject().put("type", "revoked").toString())
     }
 
@@ -202,9 +479,7 @@ class ContactRepository(private val context: Context) {
 
     fun addTransfer(item: TransferItem) {
         synchronized(lock) {
-            _transfers.update { list ->
-                (listOf(item) + list).take(200)
-            }
+            _transfers.update { list -> (listOf(item) + list).take(200) }
             saveToDisk()
         }
         if (item.direction == TransferDirection.OUTGOING) {
@@ -218,11 +493,11 @@ class ContactRepository(private val context: Context) {
         }
     }
 
-    fun markItemDownloaded(itemId: String, contactId: String) {
+    fun markItemDownloaded(itemId: String, peerId: String) {
         synchronized(lock) {
             _transfers.update { list ->
                 list.map {
-                    if (it.id == itemId && it.contactId == contactId) {
+                    if (it.id == itemId && it.contactId == peerId) {
                         it.copy(downloadedByPeer = true, status = TransferStatus.COMPLETED)
                     } else it
                 }
@@ -242,24 +517,25 @@ class ContactRepository(private val context: Context) {
         }
     }
 
-    fun queueOutgoingText(contact: TrustedContact, text: String): TransferItem {
+    fun queueOutgoingText(targetId: String, targetName: String, text: String, isTrusted: Boolean): TransferItem {
         val item = TransferItem(
             id = UUID.randomUUID().toString(),
             direction = TransferDirection.OUTGOING,
             kind = TransferKind.TEXT,
-            contactId = contact.id,
-            contactName = contact.name,
+            contactId = targetId,
+            contactName = targetName,
+            isFromTrustedContact = isTrusted,
             fileName = "文本消息",
             mimeType = "text/plain",
             sizeBytes = text.toByteArray(Charsets.UTF_8).size.toLong(),
             textContent = text,
-            status = TransferStatus.READY_FOR_IPHONE
+            status = TransferStatus.READY_FOR_PEER
         )
         addTransfer(item)
         return item
     }
 
-    fun queueOutgoingUri(contact: TrustedContact, uri: Uri): TransferItem? {
+    fun queueOutgoingUri(targetId: String, targetName: String, uri: Uri, isTrusted: Boolean): TransferItem? {
         val resolver = context.contentResolver
         var displayName = "shared_${System.currentTimeMillis()}"
         var size = -1L
@@ -268,12 +544,8 @@ class ContactRepository(private val context: Context) {
             if (c.moveToFirst()) {
                 val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIdx >= 0 && !c.isNull(nameIdx)) {
-                    displayName = c.getString(nameIdx)
-                }
-                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) {
-                    size = c.getLong(sizeIdx)
-                }
+                if (nameIdx >= 0 && !c.isNull(nameIdx)) displayName = c.getString(nameIdx)
+                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
             }
         }
 
@@ -300,28 +572,21 @@ class ContactRepository(private val context: Context) {
             id = itemId,
             direction = TransferDirection.OUTGOING,
             kind = TransferKind.FILE,
-            contactId = contact.id,
-            contactName = contact.name,
+            contactId = targetId,
+            contactName = targetName,
+            isFromTrustedContact = isTrusted,
             fileName = displayName,
             mimeType = mimeType,
             sizeBytes = destFile.length(),
             localPath = destFile.absolutePath,
             contentUri = uri.toString(),
-            status = TransferStatus.READY_FOR_IPHONE
+            status = TransferStatus.READY_FOR_PEER
         )
         addTransfer(item)
         return item
     }
 
-    fun getOutgoingItemsForContact(contactId: String): List<TransferItem> {
-        return _transfers.value.filter {
-            it.contactId == contactId && it.direction == TransferDirection.OUTGOING
-        }
-    }
-
-    fun getTransferById(itemId: String): TransferItem? {
-        return _transfers.value.firstOrNull { it.id == itemId }
-    }
+    fun getTransferById(itemId: String): TransferItem? = _transfers.value.firstOrNull { it.id == itemId }
 
     suspend fun requestIncomingApproval(request: IncomingApprovalRequest): Boolean {
         val deferred = CompletableDeferred<Boolean>()
@@ -340,8 +605,8 @@ class ContactRepository(private val context: Context) {
         _pendingApprovals.update { list -> list.filterNot { it.id == requestId } }
     }
 
-    fun notifySse(contactId: String, jsonPayload: String) {
-        _sseEvents.tryEmit(contactId to jsonPayload)
+    fun notifySse(peerId: String, jsonPayload: String) {
+        _sseEvents.tryEmit(peerId to jsonPayload)
     }
 
     fun transferToJson(item: TransferItem): JSONObject {
@@ -358,6 +623,12 @@ class ContactRepository(private val context: Context) {
             .put("status", item.status.name)
             .put("createdAt", item.createdAt)
             .put("downloadedByPeer", item.downloadedByPeer)
+    }
+
+    private fun generateToken(): String {
+        val bytes = ByteArray(24)
+        secureRandom.nextBytes(bytes)
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
     }
 
     private fun saveToDisk() {
@@ -382,6 +653,9 @@ class ContactRepository(private val context: Context) {
                         .put("name", c.name)
                         .put("deviceModel", c.deviceModel)
                         .put("token", c.token)
+                        .put("lastIp", c.lastIp ?: JSONObject.NULL)
+                        .put("peerPort", c.peerPort ?: JSONObject.NULL)
+                        .put("peerKind", c.peerKind.name)
                         .put("autoAccept", c.autoAccept)
                         .put("isDefaultTarget", c.isDefaultTarget)
                         .put("createdAt", c.createdAt)
@@ -399,6 +673,12 @@ class ContactRepository(private val context: Context) {
                         .put("kind", t.kind.name)
                         .put("contactId", t.contactId)
                         .put("contactName", t.contactName)
+                        .put("peerModel", t.peerModel)
+                        .put("peerIp", t.peerIp ?: JSONObject.NULL)
+                        .put("peerPort", t.peerPort ?: JSONObject.NULL)
+                        .put("peerKind", t.peerKind.name)
+                        .put("peerToken", t.peerToken ?: JSONObject.NULL)
+                        .put("isFromTrustedContact", t.isFromTrustedContact)
                         .put("fileName", t.fileName)
                         .put("mimeType", t.mimeType)
                         .put("sizeBytes", t.sizeBytes)
@@ -439,8 +719,12 @@ class ContactRepository(private val context: Context) {
                     loadedContacts += TrustedContact(
                         id = o.getString("id"),
                         name = o.getString("name"),
-                        deviceModel = o.optString("deviceModel", "iPhone"),
+                        deviceModel = o.optString("deviceModel", "Apple Device"),
                         token = o.getString("token"),
+                        lastIp = o.optString("lastIp").takeIf { it.isNotEmpty() && it != "null" },
+                        peerPort = if (o.has("peerPort") && !o.isNull("peerPort")) o.optInt("peerPort") else null,
+                        peerKind = runCatching { NearbyPeerKind.valueOf(o.optString("peerKind", "WEB_SESSION")) }
+                            .getOrDefault(NearbyPeerKind.WEB_SESSION),
                         autoAccept = o.optBoolean("autoAccept", true),
                         isDefaultTarget = o.optBoolean("isDefaultTarget", i == 0),
                         createdAt = o.optLong("createdAt", System.currentTimeMillis()),
@@ -461,7 +745,14 @@ class ContactRepository(private val context: Context) {
                         kind = runCatching { TransferKind.valueOf(o.getString("kind")) }
                             .getOrDefault(TransferKind.FILE),
                         contactId = o.optString("contactId", ""),
-                        contactName = o.optString("contactName", "iPhone"),
+                        contactName = o.optString("contactName", "附近设备"),
+                        peerModel = o.optString("peerModel", "Apple Device"),
+                        peerIp = o.optString("peerIp").takeIf { it.isNotEmpty() && it != "null" },
+                        peerPort = if (o.has("peerPort") && !o.isNull("peerPort")) o.optInt("peerPort") else null,
+                        peerKind = runCatching { NearbyPeerKind.valueOf(o.optString("peerKind", "WEB_SESSION")) }
+                            .getOrDefault(NearbyPeerKind.WEB_SESSION),
+                        peerToken = o.optString("peerToken").takeIf { it.isNotEmpty() && it != "null" },
+                        isFromTrustedContact = o.optBoolean("isFromTrustedContact", true),
                         fileName = o.optString("fileName", "file"),
                         mimeType = o.optString("mimeType", "application/octet-stream"),
                         sizeBytes = o.optLong("sizeBytes", 0L),

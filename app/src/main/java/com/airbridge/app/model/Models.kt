@@ -3,8 +3,8 @@ package com.airbridge.app.model
 import android.os.Build
 
 enum class TransferDirection {
-    INCOMING, // iPhone -> Android
-    OUTGOING  // Android -> iPhone
+    INCOMING, // Peer (iPhone/Mac) -> Android
+    OUTGOING  // Android -> Peer (iPhone/Mac)
 }
 
 enum class TransferKind {
@@ -14,17 +14,39 @@ enum class TransferKind {
 
 enum class TransferStatus {
     PENDING_APPROVAL,
-    READY_FOR_IPHONE,
+    READY_FOR_PEER,
     COMPLETED,
     REJECTED,
     FAILED
 }
+
+enum class NearbyPeerKind {
+    MAC_AGENT,      // macOS running airbridge_mac.py (supports direct Android -> Mac push!)
+    WEB_SESSION,    // iPhone / Mac browser currently open on AirBridge (zero-QR instant session)
+    APPLE_MDNS      // iPhone / Mac discovered via Apple Bonjour on LAN (needs browser/agent open to receive)
+}
+
+data class NearbyPeer(
+    val id: String,
+    val name: String,
+    val deviceModel: String,
+    val ip: String,
+    val port: Int,
+    val kind: NearbyPeerKind,
+    val token: String? = null,
+    val isTrustedContact: Boolean = false,
+    val contactId: String? = null,
+    val lastSeenAt: Long = System.currentTimeMillis()
+)
 
 data class TrustedContact(
     val id: String,
     val name: String,
     val deviceModel: String,
     val token: String,
+    val lastIp: String? = null,
+    val peerPort: Int? = null,
+    val peerKind: NearbyPeerKind = NearbyPeerKind.WEB_SESSION,
     val autoAccept: Boolean = true,
     val isDefaultTarget: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
@@ -37,6 +59,12 @@ data class TransferItem(
     val kind: TransferKind,
     val contactId: String,
     val contactName: String,
+    val peerModel: String = "Apple Device",
+    val peerIp: String? = null,
+    val peerPort: Int? = null,
+    val peerKind: NearbyPeerKind = NearbyPeerKind.WEB_SESSION,
+    val peerToken: String? = null,
+    val isFromTrustedContact: Boolean = false,
     val fileName: String,
     val mimeType: String,
     val sizeBytes: Long,
@@ -81,9 +109,20 @@ data class IncomingApprovalRequest(
     val kind: TransferKind
 )
 
+data class PostTransferContactPrompt(
+    val peerId: String,
+    val peerName: String,
+    val deviceModel: String,
+    val token: String,
+    val ip: String?,
+    val port: Int?,
+    val peerKind: NearbyPeerKind
+)
+
 data class ServerRuntimeState(
     val isRunning: Boolean = false,
     val mdnsActive: Boolean = false,
+    val isScanningLan: Boolean = false,
     val primaryIp: String? = null,
     val allIps: List<String> = emptyList(),
     val port: Int = 8765,
@@ -93,4 +132,5 @@ data class ServerRuntimeState(
 ) {
     val mdnsUrl: String get() = "http://$mdnsHost:$port"
     val ipUrl: String? get() = primaryIp?.let { "http://$it:$port" }
+    val bestReachableUrl: String get() = ipUrl ?: mdnsUrl
 }
