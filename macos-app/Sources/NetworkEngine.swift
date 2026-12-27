@@ -334,10 +334,10 @@ final class NetworkEngine: NSObject {
             let manifest = """
             {"name":"灵犀隔空 · \(AppStore.escapeJson(store.settings.deviceName))","short_name":"灵犀隔空","start_url":"/","display":"standalone","background_color":"#0B1120","theme_color":"#0A84FF","icons":[{"src":"/apple-touch-icon.png","sizes":"180x180","type":"image/png"}]}
             """
-            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(manifest.utf8))
+            sendResponse(fd, status: 200, reason: "OK", contentType: "application/manifest+json; charset=utf-8", body: Data(manifest.utf8), extraHeaders: ["Cache-Control": "public, max-age=3600"])
 
         case ("GET", "/apple-touch-icon.png"):
-            sendResponse(fd, status: 200, reason: "OK", contentType: "image/png", body: Self.makeTouchIconPng())
+            sendResponse(fd, status: 200, reason: "OK", contentType: "image/png", body: Self.cachedTouchIconPng, extraHeaders: ["Cache-Control": "public, max-age=3600"])
 
         case ("GET", "/ping"), ("GET", "/api/ping"):
             let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"url\":\"\(AppStore.escapeJson(store.bestUrl))\"}"
@@ -1002,7 +1002,9 @@ final class NetworkEngine: NSObject {
         var head = "HTTP/1.1 \(status) \(reason)\r\n"
         head += "Content-Type: \(contentType)\r\n"
         head += "Content-Length: \(body.count)\r\n"
-        head += "Cache-Control: no-store\r\n"
+        if extraHeaders["Cache-Control"] == nil {
+            head += "Cache-Control: no-store\r\n"
+        }
         head += "Access-Control-Allow-Origin: *\r\n"
         head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
         head += "Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-File-Name, X-Mime-Type, Authorization\r\n"
@@ -1093,36 +1095,49 @@ final class NetworkEngine: NSObject {
         return candidates.sorted { $0.priority < $1.priority }.first?.ip
     }
 
+    static let cachedTouchIconPng: Data = makeTouchIconPng()
+
     static func makeTouchIconPng() -> Data {
-        let size = NSSize(width: 180, height: 180)
-        let img = NSImage(size: size)
-        img.lockFocus()
-        let rect = NSRect(origin: .zero, size: size)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 38, yRadius: 38)
-        NSGradient(starting: NSColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1.0),
-                   ending: NSColor(red: 0.15, green: 0.39, blue: 0.92, alpha: 1.0))?.draw(in: path, angle: -45)
-        NSColor.white.setStroke()
-        let arc1 = NSBezierPath()
-        arc1.lineWidth = 11
-        arc1.lineCapStyle = .round
-        arc1.appendArc(withCenter: NSPoint(x: 90, y: 90), radius: 52, startAngle: -35, endAngle: 215)
-        arc1.stroke()
-
-        let arc2 = NSBezierPath()
-        arc2.lineWidth = 11
-        arc2.lineCapStyle = .round
-        arc2.appendArc(withCenter: NSPoint(x: 90, y: 90), radius: 32, startAngle: -35, endAngle: 215)
-        arc2.stroke()
-
-        NSColor.white.setFill()
-        NSBezierPath(ovalIn: NSRect(x: 78, y: 78, width: 24, height: 24)).fill()
-        img.unlockFocus()
-
-        guard let tiff = img.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff),
-              let png = rep.representation(using: .png, properties: [:]) else {
+        let size = 180
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
             return Data()
         }
-        return png
+
+        // Thread-safe CoreGraphics gradient background
+        let colors = [
+            CGColor(red: 0.04, green: 0.52, blue: 1.0, alpha: 1.0),
+            CGColor(red: 0.15, green: 0.39, blue: 0.92, alpha: 1.0)
+        ] as CFArray
+        if let grad = CGGradient(colorsSpace: colorSpace, colors: colors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: CGFloat(size)), end: CGPoint(x: CGFloat(size), y: 0), options: [])
+        }
+
+        // White concentric wave arcs + center dot
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setLineWidth(11)
+        ctx.setLineCap(.round)
+
+        let center = CGPoint(x: 90, y: 88)
+        ctx.addArc(center: center, radius: 52, startAngle: -0.6, endAngle: CGFloat.pi + 0.6, clockwise: false)
+        ctx.strokePath()
+
+        ctx.addArc(center: center, radius: 32, startAngle: -0.6, endAngle: CGFloat.pi + 0.6, clockwise: false)
+        ctx.strokePath()
+
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fillEllipse(in: CGRect(x: 78, y: 76, width: 24, height: 24))
+
+        guard let cgImg = ctx.makeImage() else { return Data() }
+        let rep = NSBitmapImageRep(cgImage: cgImg)
+        return rep.representation(using: .png, properties: [:]) ?? Data()
     }
 }

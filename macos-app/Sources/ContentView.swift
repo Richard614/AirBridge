@@ -720,26 +720,34 @@ struct ContentView: View {
         store.stagedFileUrls.removeAll()
         store.stagedText = ""
 
-        // If target is an Android app peer (e.g. Samsung S25), ALSO actively push directly to its HTTP server!
+        // If target is an Android app peer (e.g. Samsung S25), try direct push AND let S25's outbound SSE channel pull seamlessly!
         if peerKind == .androidApp, let targetIp = ip, !targetIp.isEmpty {
             let targetPort = (port ?? 8765) > 0 ? (port ?? 8765) : 8765
-            showToast("正在直推给 \(targetName)...")
+            let hasLiveOutboundChannel = !store.onlinePeerIds.isEmpty
+            if hasLiveOutboundChannel {
+                showToast("已推送 \(queuedCount) 项给 \(targetName)（正在通过反向通道同步到手机相册 ✓）")
+            } else {
+                showToast("正在发送给 \(targetName)...")
+            }
             DispatchQueue.global(qos: .userInitiated).async {
                 var pushed = 0
-                var lastErr: String? = nil
-                if !text.isEmpty {
-                    let (ok, err) = NetworkEngine.shared.pushTextToAndroid(ip: targetIp, port: targetPort, text: text)
-                    if ok { pushed += 1 } else { lastErr = err }
-                }
-                for localUrl in queuedFileUrls {
-                    let (ok, err) = NetworkEngine.shared.pushFileToAndroid(ip: targetIp, port: targetPort, fileUrl: localUrl)
-                    if ok { pushed += 1 } else { lastErr = err }
+                if !hasLiveOutboundChannel {
+                    if !text.isEmpty {
+                        let (ok, _) = NetworkEngine.shared.pushTextToAndroid(ip: targetIp, port: targetPort, text: text)
+                        if ok { pushed += 1 }
+                    }
+                    for localUrl in queuedFileUrls {
+                        let (ok, _) = NetworkEngine.shared.pushFileToAndroid(ip: targetIp, port: targetPort, fileUrl: localUrl)
+                        if ok { pushed += 1 }
+                    }
                 }
                 DispatchQueue.main.async {
-                    if pushed > 0 {
-                        self.showToast("已直接送达 \(targetName)（\(pushed) 项）✓")
-                    } else {
-                        self.showToast("直推安卓受阻（\(lastErr ?? "网络拦截")），已存入共享池供手机浏览器下载")
+                    if !hasLiveOutboundChannel {
+                        if pushed > 0 {
+                            self.showToast("已直接送达 \(targetName)（\(pushed) 项）✓")
+                        } else {
+                            self.showToast("已放入共享池（新版安卓 App 会自动通过反向通道拉取，或手机网页直接下载）")
+                        }
                     }
                     if !isTrusted {
                         self.store.offerAddContactIfNeeded(

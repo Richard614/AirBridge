@@ -22,6 +22,7 @@ import com.airbridge.app.model.TransferItem
 import com.airbridge.app.model.TransferKind
 import com.airbridge.app.net.HttpBridgeServer
 import com.airbridge.app.net.LanDiscoveryManager
+import com.airbridge.app.net.MacHubSyncClient
 import com.airbridge.app.net.MdnsResponder
 import com.airbridge.app.net.NetworkUtils
 import com.airbridge.app.net.WifiNetworkBinder
@@ -39,6 +40,7 @@ class AirBridgeService : Service() {
     private lateinit var httpServer: HttpBridgeServer
     private lateinit var mdnsResponder: MdnsResponder
     private lateinit var lanDiscovery: LanDiscoveryManager
+    private lateinit var macHubSync: MacHubSyncClient
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -48,6 +50,12 @@ class AirBridgeService : Service() {
         val app = application as AirBridgeApp
         mdnsResponder = MdnsResponder(this, scope)
         lanDiscovery = LanDiscoveryManager(this, app.repository, scope)
+        macHubSync = MacHubSyncClient(
+            context = this,
+            repository = app.repository,
+            scope = scope,
+            onIncomingSaved = { item -> postReceivedNotification(item) }
+        )
         httpServer = HttpBridgeServer(
             context = this,
             repository = app.repository,
@@ -104,6 +112,7 @@ class AirBridgeService : Service() {
         httpServer.start(settings.port)
         mdnsResponder.start(settings.mdnsHost, settings.port, settings.deviceName)
         lanDiscovery.start()
+        macHubSync.start()
         registerNetworkWatcher()
         refreshNetworkState()
 
@@ -119,6 +128,7 @@ class AirBridgeService : Service() {
         unregisterNetworkWatcher()
         releaseWifiLock()
         WifiNetworkBinder.clearProcessBinding(this)
+        if (::macHubSync.isInitialized) macHubSync.stop()
         if (::lanDiscovery.isInitialized) lanDiscovery.stop()
         if (::httpServer.isInitialized) httpServer.stop()
         if (::mdnsResponder.isInitialized) mdnsResponder.stop()
