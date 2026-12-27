@@ -1,4 +1,4 @@
-name: Build AirBridge (Android APK + macOS DMG)
+name: Build AirBridge (Android APK + Windows EXE + macOS DMG)
 
 on:
   push:
@@ -46,12 +46,41 @@ jobs:
           else
             gh release create latest AirBridge-latest.apk \
               --title "AirBridge 灵犀隔空 最新版" \
-              --notes "直接下载对应平台安装包即可：\n- 安卓手机：AirBridge-latest.apk\n- macOS (Apple Silicon)：AirBridge-macOS.dmg（双击拖入 Applications 即可）"
+              --notes "直接下载对应平台安装包即可：\n- Android 手机：AirBridge-latest.apk\n- Windows 10/11：AirBridge-Windows.exe（免安装绿色单文件，双击即用）\n- macOS (Apple Silicon)：AirBridge-macOS.dmg（双击拖入 Applications 即可）"
           fi
+
+  build-windows-exe:
+    runs-on: windows-latest
+    needs: build-apk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish Single-File Windows EXE
+        run: dotnet publish windows-app/AirBridgeWin.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o windows-app/publish
+
+      - name: Upload Windows EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirBridge-Windows-EXE
+          path: windows-app/publish/AirBridge-Windows.exe
+          retention-days: 30
+
+      - name: Publish Windows EXE to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload latest windows-app/publish/AirBridge-Windows.exe --clobber
 
   build-macos-dmg:
     runs-on: macos-latest
-    needs: build-apk
+    needs: build-windows-exe
+    continue-on-error: true
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -81,10 +110,4 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view latest >/dev/null 2>&1; then
-            gh release upload latest AirBridge-macOS.dmg --clobber
-          else
-            gh release create latest AirBridge-macOS.dmg \
-              --title "AirBridge 灵犀隔空 最新版" \
-              --notes "直接下载对应平台安装包即可：\n- 安卓手机：AirBridge-latest.apk\n- macOS (Apple Silicon)：AirBridge-macOS.dmg（双击拖入 Applications 即可）"
-          fi
+          gh release upload latest AirBridge-macOS.dmg --clobber

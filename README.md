@@ -1,17 +1,18 @@
 # 灵犀隔空 · AirBridge
 
-**一套面向 Apple 生态（macOS + iPhone）与 Android（如三星 Galaxy）的私有局域网无损隔空传输系统。**
+**一套面向 Apple 生态（macOS + iPhone）、Windows 电脑与 Android（如三星 Galaxy）的私有局域网无损隔空传输系统。**
 
-以常驻在线的 **macOS 原生软件** 为家庭局域网中枢，彻底解决 LocalSend 搜不到设备、系统 AirDrop 每次需要手点「所有人（10 分钟）」、以及手机挂 VPN 导致局域网互传失败等痛点。
+以常驻在线的 **macOS / Windows 原生桌面端** 为局域网中枢，彻底解决 LocalSend 搜不到设备、系统 AirDrop 每次需要手点「所有人（10 分钟）」、以及手机挂 VPN 导致局域网互传失败等痛点。
 
 ---
 
 ## 核心特性
 
-- **三端无缝互通（Mac ↔ Android ↔ iPhone）**
+- **四端无缝互通（macOS / Windows ↔ Android ↔ iPhone）**
   - **macOS 端**：100% 原生 SwiftUI + AppKit 应用（Apple Silicon 原生构建，约 1.1 MB），菜单栏静默常驻，支持拖拽文件发送、原图/视频/文档无损互传。
+  - **Windows 端**：原生 .NET 8 WinForms 单文件绿色可执行程序（`AirBridge-Windows.exe`，双击即用、无需装运行库），托盘常驻、支持资源管理器拖拽发送、二维码直连、网址自动弹开与三端共享池。
   - **Android 端**：原生 Kotlin + Jetpack Compose 应用，支持首页直接选择「媒体 / 文件 / 文字 / 剪贴板」，支持安卓系统分享菜单直接推送。
-  - **iPhone 端**：**零安装、免签名**！Safari 打开一次 Mac 局域网地址并「添加到主屏幕」，即拥有独立桌面图标与原生级存相册体验（`navigator.share` 调起 iOS 原生存图菜单）。
+  - **iPhone 端**：**零安装、免签名**！Safari 打开一次电脑局域网地址并「添加到主屏幕」，即拥有独立桌面图标与原生级存相册体验（`navigator.share` 调起 iOS 原生存图菜单）。
 - **100% 字节级无损 & 零拷贝直传（Zero-Copy）**
   - 原图、HEIC/RAW、4K 视频、任意文件全程原始二进制流传输，**不做任何画质压缩、视频转码或 EXIF 裁剪**。
   - **Mac 和安卓发送本地文件时不产生副本**：只读引用原文件路径/URI 直接流式发送，0 字节额外硬盘垃圾占用；删除传输记录绝不删除原文件。
@@ -58,6 +59,11 @@
   ```
 - *建议*：在 macOS **系统设置 → 通用 → 登录项与扩展** 中添加「灵犀隔空」，开机自动静默驻留顶部菜单栏。
 
+### 1.5 Windows 端安装（Windows 10 / 11）
+- 前往仓库 [Releases](../../releases/latest) 直接下载 **`AirBridge-Windows.exe`**（独立单文件，无需安装 .NET 运行库，双击即可运行）。
+- 首次启动如弹出 **Windows Defender 防火墙** 提示，请勾选 **「专用网络」** 并点击 **「允许访问」**。
+- 收到手机发来的文件默认无损保存在 `%USERPROFILE%\Downloads\AirBridge`（下载\AirBridge），发送电脑本地文件同样为**零拷贝**，关闭窗口自动缩小到右下角托盘继续待命。
+
 ### 2. Android 端安装
 1. 在安卓手机浏览器打开仓库 [Releases](../../releases/latest)，下载 **`AirBridge-latest.apk`** 并安装。
    - *三星手机提示*：若系统拦截第三方安装，请在「设置 → 安全和隐私 → 自动拦截程序」临时关闭后再安装；跨构建升级若提示签名冲突，先卸载旧版再安装即可。
@@ -94,6 +100,13 @@ AirBridge/
 │       ├── NetworkEngine.swift       # POSIX HTTP/SSE 服务端、UDP/Bonjour 与安卓直推
 │       ├── AppStore.swift            # 零拷贝文件索引、联络人与三端共享池状态管理
 │       └── WebClientHtml.swift       # 内嵌 iPhone / 手机端零安装 PWA 网页
+├── windows-app/                      # Windows 原生工程 (.NET 8 WinForms 单文件 EXE)
+│   ├── AirBridgeWin.csproj           # 单文件自包含打包配置 (win-x64)
+│   ├── Program.cs                    # 应用入口
+│   ├── MainForm.cs                   # 原生桌面 UI、拖拽、二维码与系统托盘常驻
+│   ├── NetworkEngine.cs              # TCP HTTP/SSE 服务端、UDP 45876 发现与网址自动弹开
+│   ├── AppStore.cs                   # 零拷贝文件索引、联络人与三端共享池状态管理
+│   └── WebClientHtml.cs              # 内嵌 iPhone / 手机端零安装 PWA 网页
 ├── macos/
 │   ├── airbridge_mac.py              # 轻量命令行版 macOS 自动发现接收端（Python 3 零依赖）
 │   └── airbridge-send.sh             # macOS 终端 / 访达快速发送脚本

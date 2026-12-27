@@ -21,3 +21,8 @@ __pycache__/
 
 # Compiled macOS app bundle (rebuildable via macos-app/build_mac_app.sh)
 macos-app/build/
+
+# Windows .NET build outputs
+windows-app/bin/
+windows-app/obj/
+windows-app/publish/
