@@ -142,6 +142,7 @@ fun AirBridgeScreen(
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var showQrFallbackDialog by remember { mutableStateOf(false) }
+    var showManualConnectDialog by remember { mutableStateOf(false) }
     var showTextComposer by remember { mutableStateOf(false) }
     var passivePeerHelpTarget by remember { mutableStateOf<NearbyPeer?>(null) }
 
@@ -410,6 +411,7 @@ fun AirBridgeScreen(
                         AirBridgeService.scanNow(context)
                         Toast.makeText(context, "正在刷新局域网设备...", Toast.LENGTH_SHORT).show()
                     },
+                    onOpenManualConnect = { showManualConnectDialog = true },
                     onCopyAddress = {
                         copyToClipboard(context, runtimeState.bestReachableUrl)
                         Toast.makeText(context, "已复制局域网直连地址：${runtimeState.bestReachableUrl}", Toast.LENGTH_SHORT).show()
@@ -514,6 +516,37 @@ fun AirBridgeScreen(
                 )
             }
         }
+    }
+
+    // Manual PC (Windows/Mac) IP Connect Dialog (100% fallback when router/firewall blocks UDP discovery!)
+    if (showManualConnectDialog) {
+        ManualPcConnectDialog(
+            onConnect = { rawInput ->
+                val cleaned = rawInput.trim()
+                    .removePrefix("http://")
+                    .removePrefix("https://")
+                    .substringBefore('/')
+                val host = cleaned.substringBefore(':').trim()
+                val port = cleaned.substringAfter(':', "8766").toIntOrNull() ?: 8766
+                if (host.isBlank()) {
+                    Toast.makeText(context, "请输入电脑显示的局域网 IP，例如 192.168.1.10", Toast.LENGTH_SHORT).show()
+                    return@ManualPcConnectDialog
+                }
+                showManualConnectDialog = false
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        LanDiscoveryManager.probePcHost(host, port)
+                    }
+                    if (result != null) {
+                        repository.upsertNearbyPeer(result)
+                        Toast.makeText(context, "已连接电脑：${result.name} (${result.ip})", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "连不上 $host:$port，请确认电脑已放行防火墙且在同一局域网", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onDismiss = { showManualConnectDialog = false }
+        )
     }
 
     // Optional Direct-IP Address & QR fallback dialog (NO pairing code needed!)
@@ -688,6 +721,7 @@ private fun HomeTab(
     onPasteClipboard: () -> Unit,
     onClearStaged: () -> Unit,
     onScanNow: () -> Unit,
+    onOpenManualConnect: () -> Unit,
     onCopyAddress: () -> Unit,
     onShowQrFallback: () -> Unit,
     onSendToContact: (TrustedContact) -> Unit,
@@ -862,10 +896,15 @@ private fun HomeTab(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                TextButton(onClick = onScanNow) {
-                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("刷新搜索")
+                Row {
+                    TextButton(onClick = onOpenManualConnect, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("+ 输电脑IP")
+                    }
+                    TextButton(onClick = onScanNow, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(2.dp))
+                        Text("刷新")
+                    }
                 }
             }
         }
@@ -1436,6 +1475,42 @@ private fun ContactsAndSettingsTab(
             }
         }
     }
+}
+
+@Composable
+private fun ManualPcConnectDialog(
+    onConnect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var input by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("手动直连 Windows / Mac 电脑") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "如果路由器或防火墙拦截了局域网广播，可直接输入电脑端「灵犀隔空」左侧显示的 IP 地址（如 192.168.1.10 或 192.168.1.10:8766）：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("例如：192.168.31.38") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onConnect(input) }, enabled = input.isNotBlank()) {
+                Text("连接电脑")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
 }
 
 @Composable

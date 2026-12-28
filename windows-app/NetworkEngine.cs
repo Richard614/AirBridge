@@ -64,13 +64,18 @@ public class NetworkEngine
     {
         Task.Run(() =>
         {
-            SendUdpAnnouncement("255.255.255.255");
-            var ip = DetectPrimaryLanIp();
-            if (!string.IsNullOrEmpty(ip))
+            var lanIps = DetectAllLanIps();
+            if (lanIps.Count == 0)
             {
+                SendUdpAnnouncement(null, "255.255.255.255");
+                return;
+            }
+            foreach (var ip in lanIps)
+            {
+                SendUdpAnnouncement(ip, "255.255.255.255");
                 var parts = ip.Split('.');
                 if (parts.Length == 4)
-                    SendUdpAnnouncement($"{parts[0]}.{parts[1]}.{parts[2]}.255");
+                    SendUdpAnnouncement(ip, $"{parts[0]}.{parts[1]}.{parts[2]}.255");
             }
         });
     }
@@ -129,15 +134,26 @@ public class NetworkEngine
         catch { }
     }
 
-    private void SendUdpAnnouncement(string targetIp)
+    private void SendUdpAnnouncement(string localBindIp, string targetIp)
     {
         try
         {
-            if (_udpClient == null) return;
             var id = "win_" + Environment.MachineName;
             var json = $"{{\"type\":\"airbridge_agent\",\"id\":\"{AppStore.EscapeJson(id)}\",\"name\":\"{AppStore.EscapeJson(_store.Settings.DeviceName)}\",\"model\":\"Windows · 灵犀接收端\",\"port\":{_store.Settings.Port}}}";
             var bytes = Encoding.UTF8.GetBytes(json);
-            _udpClient.Send(bytes, bytes.Length, new IPEndPoint(IPAddress.Parse(targetIp), UdpDiscoveryPort));
+            var dest = new IPEndPoint(IPAddress.Parse(targetIp), UdpDiscoveryPort);
+
+            if (!string.IsNullOrEmpty(localBindIp))
+            {
+                // Bind explicitly to the physical LAN IP so Windows doesn't route broadcast into WSL/Hyper-V/VPN adapters!
+                using var sender = new UdpClient(new IPEndPoint(IPAddress.Parse(localBindIp), 0));
+                sender.EnableBroadcast = true;
+                sender.Send(bytes, bytes.Length, dest);
+            }
+            else if (_udpClient != null)
+            {
+                _udpClient.Send(bytes, bytes.Length, dest);
+            }
         }
         catch { }
     }
@@ -152,7 +168,7 @@ public class NetworkEngine
                 return;
 
             // Reply immediately so Android discovers Windows PC in <50ms
-            SendUdpAnnouncement(senderIp);
+            SendUdpAnnouncement(_store.PrimaryIp, senderIp);
 
             var name = root.TryGetProperty("name", out var n) ? (n.GetString() ?? "安卓手机") : "安卓手机";
             var port = root.TryGetProperty("port", out var p) ? p.GetInt32() : 8765;
@@ -946,7 +962,7 @@ public class NetworkEngine
         return path;
     }
 
-    public static string DetectPrimaryLanIp()
+    public static List<string> DetectAllLanIps()
     {
         var candidates = new List<(int prio, string ip)>();
         try
@@ -959,7 +975,8 @@ public class NetworkEngine
                 var desc = (nic.Description + " " + nic.Name).ToLowerInvariant();
                 if (desc.Contains("virtual") || desc.Contains("vmware") || desc.Contains("vbox") ||
                     desc.Contains("hyper-v") || desc.Contains("wintun") || desc.Contains("tap-") ||
-                    desc.Contains("clash") || desc.Contains("mihomo") || desc.Contains("tailscale"))
+                    desc.Contains("clash") || desc.Contains("mihomo") || desc.Contains("tailscale") ||
+                    desc.Contains("wsl") || desc.Contains("vethernet"))
                     continue;
 
                 int prio = nic.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 ? 1
@@ -977,8 +994,10 @@ public class NetworkEngine
             }
         }
         catch { }
-        return candidates.OrderBy(c => c.prio).Select(c => c.ip).FirstOrDefault();
+        return candidates.OrderBy(c => c.prio).Select(c => c.ip).Distinct().ToList();
     }
+
+    public static string DetectPrimaryLanIp() => DetectAllLanIps().FirstOrDefault();
 
     public static byte[] RenderTouchIconPng()
     {

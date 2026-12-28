@@ -191,7 +191,7 @@ public class MainForm : Form
         sideFlow.Controls.Add(btnPair);
 
         var refreshBtn = MakeButton("刷新广播并搜索手机", 0, 0, sideInnerW, 34, Color.FromArgb(239, 246, 255), Color.FromArgb(10, 132, 255));
-        refreshBtn.Margin = new Padding(0, 0, 0, 12);
+        refreshBtn.Margin = new Padding(0, 0, 0, 6);
         refreshBtn.Click += (_, _) =>
         {
             _engine.RefreshIp();
@@ -199,6 +199,11 @@ public class MainForm : Form
             RefreshAllUi();
         };
         sideFlow.Controls.Add(refreshBtn);
+
+        var fwBtn = MakeButton("手机搜不到？一键放行防火墙", 0, 0, sideInnerW, 32, Color.FromArgb(254, 243, 199), Color.FromArgb(146, 64, 14));
+        fwBtn.Margin = new Padding(0, 0, 0, 12);
+        fwBtn.Click += (_, _) => AllowWindowsFirewallPorts();
+        sideFlow.Controls.Add(fwBtn);
 
         var optGroup = new GroupBox
         {
@@ -755,6 +760,29 @@ public class MainForm : Form
         _stagedText = "";
         UpdateStagedUi();
         ShowBalloon("灵犀隔空 · 已发送", $"已推送 {sent} 项给 {targetName}（手机会自动拉取或实时弹出）");
+    }
+
+    private void AllowWindowsFirewallPorts()
+    {
+        try
+        {
+            int port = _store.Settings.Port;
+            var cmd = $"/c netsh advfirewall firewall delete rule name=\"AirBridge TCP\" & netsh advfirewall firewall delete rule name=\"AirBridge UDP\" & netsh advfirewall firewall add rule name=\"AirBridge TCP\" dir=in action=allow protocol=TCP localport={port} profile=any & netsh advfirewall firewall add rule name=\"AirBridge UDP\" dir=in action=allow protocol=UDP localport=45876 profile=any";
+            var psi = new ProcessStartInfo("cmd.exe", cmd)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            var p = Process.Start(psi);
+            p?.WaitForExit(10000);
+            _engine.BroadcastNow();
+            MessageBox.Show(this, $"已放行 Windows 防火墙 TCP {port} 和 UDP 45876 端口（专用+公用网络均已允许），现在在手机点刷新搜索即可立刻发现本电脑！", "放行成功", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(this, $"未完成放行（如取消了管理员授权）：{ex.Message}", "提示");
+        }
     }
 
     private void OfferAddContactDialog(WinNearbyPeer peer)

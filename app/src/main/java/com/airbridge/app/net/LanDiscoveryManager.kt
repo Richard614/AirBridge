@@ -254,6 +254,38 @@ class LanDiscoveryManager(
         /**
          * Directly pushes a local Android Uri straight to a discovered macOS AirBridge agent over LAN HTTP.
          */
+        fun probePcHost(ip: String, port: Int = 8766): NearbyPeer? {
+            return try {
+                val url = URL("http://$ip:$port/ping")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return null
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    val json = JSONObject(body)
+                    if (!json.optBoolean("ok", false)) return null
+                    val name = json.optString("deviceName", "电脑 ($ip)")
+                    NearbyPeer(
+                        id = "pc_$ip",
+                        name = name,
+                        deviceModel = "电脑 · 灵犀接收端",
+                        ip = ip,
+                        port = port,
+                        kind = NearbyPeerKind.MAC_AGENT,
+                        token = "pc_$ip",
+                        isTrustedContact = false
+                    )
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
         fun pushUriToMacAgent(
             context: Context,
             peer: NearbyPeer,
