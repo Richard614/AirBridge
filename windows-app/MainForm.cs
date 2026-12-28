@@ -81,7 +81,7 @@ public class MainForm : Form
         var titleLbl = new Label
         {
             Text = "灵犀隔空 AirBridge",
-            Font = new Font("Microsoft YaHei UI", 14f, FontWeight.Bold),
+            Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold),
             ForeColor = Color.FromArgb(15, 23, 42),
             AutoSize = true,
             Location = new Point(16, 16)
@@ -100,7 +100,7 @@ public class MainForm : Form
         var qrHint = new Label
         {
             Text = "iPhone / 手机免安装直连二维码",
-            Font = new Font("Microsoft YaHei UI", 8.5f, FontWeight.Bold),
+            Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(100, 116, 139),
             AutoSize = true,
             Location = new Point(16, 82)
@@ -246,7 +246,7 @@ public class MainForm : Form
         _dropLabel = new Label
         {
             Text = "⚡ 把任意文件、照片、视频直接拖到这里（零拷贝，不增加本地副本）",
-            Font = new Font("Microsoft YaHei UI", 10.5f, FontWeight.Bold),
+            Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(10, 132, 255),
             TextAlign = ContentAlignment.MiddleCenter,
             Dock = DockStyle.Top,
@@ -324,7 +324,7 @@ public class MainForm : Form
         var peersHeader = new Label
         {
             Text = "已登记联络人与当前局域网在线设备",
-            Font = new Font("Microsoft YaHei UI", 10.5f, FontWeight.Bold),
+            Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(15, 23, 42),
             Dock = DockStyle.Top,
             Height = 34,
@@ -553,7 +553,7 @@ public class MainForm : Form
         var titleLbl = new Label
         {
             Text = title,
-            Font = new Font("Microsoft YaHei UI", 10f, FontWeight.Bold),
+            Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold),
             ForeColor = Color.FromArgb(15, 23, 42),
             AutoSize = true,
             Location = new Point(14, 10)
