@@ -491,68 +491,84 @@ struct ContentView: View {
                 }
                 Spacer()
             } else {
-                List {
-                    ForEach(store.transfers) { item in
-                        HStack(spacing: 12) {
-                            Image(systemName: item.kind == .text ? "text.quote" : "doc.fill")
-                                .font(.title3)
-                                .foregroundColor(.accentColor)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.kind == .text ? (item.textContent ?? "") : item.fileName)
-                                    .fontWeight(.medium)
-                                    .lineLimit(2)
-                                let dir = item.direction == .incoming ? "\(item.contactName) → Mac" : "Mac → \(item.contactName)"
-                                Text("\(dir) · \(AppStore.formatBytes(item.sizeBytes))")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                            Spacer()
-                            if item.kind == .text, let txt = item.textContent {
-                                if let url = NetworkEngine.extractFirstUrl(from: txt) {
-                                    Button("打开网页") { NSWorkspace.shared.open(url) }
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(store.transfers) { item in
+                            HStack(alignment: .center, spacing: 12) {
+                                Image(systemName: item.kind == .text ? "text.quote" : (item.mimeType.hasPrefix("image/") ? "photo.fill" : (item.mimeType.hasPrefix("video/") ? "film.fill" : "doc.fill")))
+                                    .font(.title3)
+                                    .foregroundColor(.accentColor)
+                                    .frame(width: 30, height: 30)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.kind == .text ? (item.textContent ?? "") : item.fileName)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .lineLimit(item.kind == .text ? 2 : 1)
+                                        .truncationMode(.middle)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    let dir = item.direction == .incoming ? "\(item.contactName) → Mac" : "Mac → \(item.contactName)"
+                                    Text("\(dir) · \(AppStore.formatBytes(item.sizeBytes))")
+                                        .font(.caption)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                HStack(spacing: 6) {
+                                    if item.kind == .text, let txt = item.textContent {
+                                        if let url = NetworkEngine.extractFirstUrl(from: txt) {
+                                            Button("打开网页") { NSWorkspace.shared.open(url) }
+                                                .controlSize(.small)
+                                        }
+                                        Button("复制") {
+                                            copyText(txt)
+                                            showToast("已复制到剪贴板")
+                                        }
                                         .controlSize(.small)
+                                    } else if let path = item.localPath, FileManager.default.fileExists(atPath: path) {
+                                        Button("访达显示") {
+                                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                                        }
+                                        .controlSize(.small)
+                                        Button("转给手机") {
+                                            store.forwardItemToAllPhones(item)
+                                            showToast("已推送到三端共享池，手机打开即可下载")
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                    if !item.isFromTrustedContact && !store.contacts.contains(where: { $0.id == item.contactId }) {
+                                        Button("+ 联络人") {
+                                            store.promoteToContact(
+                                                peerId: item.contactId,
+                                                name: item.contactName,
+                                                deviceModel: item.peerModel,
+                                                token: item.peerToken,
+                                                ip: item.peerIp,
+                                                port: item.peerPort,
+                                                peerKind: item.peerKind
+                                            )
+                                            showToast("已添加为联络人")
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                    Button(role: .destructive) {
+                                        store.deleteTransfer(item.id)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                    }
+                                    .buttonStyle(.borderless)
                                 }
-                                Button("复制") {
-                                    copyText(txt)
-                                    showToast("已复制到剪贴板")
-                                }
-                                .controlSize(.small)
-                            } else if let path = item.localPath, FileManager.default.fileExists(atPath: path) {
-                                Button("访达显示") {
-                                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                                }
-                                .controlSize(.small)
-                                Button("转给手机") {
-                                    store.forwardItemToAllPhones(item)
-                                    showToast("已推送到三端共享池，手机打开即可下载")
-                                }
-                                .controlSize(.small)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
-                            if !item.isFromTrustedContact && !store.contacts.contains(where: { $0.id == item.contactId }) {
-                                Button("+ 联络人") {
-                                    store.promoteToContact(
-                                        peerId: item.contactId,
-                                        name: item.contactName,
-                                        deviceModel: item.peerModel,
-                                        token: item.peerToken,
-                                        ip: item.peerIp,
-                                        port: item.peerPort,
-                                        peerKind: item.peerKind
-                                    )
-                                    showToast("已添加为联络人")
-                                }
-                                .controlSize(.small)
-                            }
-                            Button(role: .destructive) {
-                                store.deleteTransfer(item.id)
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 12).fill(Color(nsColor: .controlBackgroundColor)))
                         }
-                        .padding(.vertical, 4)
                     }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 8)
                 }
             }
         }
