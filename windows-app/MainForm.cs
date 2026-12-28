@@ -41,9 +41,10 @@ public class MainForm : Form
 
     public MainForm()
     {
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "灵犀隔空 · AirBridge (Windows)";
-        Size = new Size(980, 680);
-        MinimumSize = new Size(860, 600);
+        Size = new Size(1060, 720);
+        MinimumSize = new Size(920, 640);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9.5f);
         BackColor = Color.FromArgb(244, 246, 250);
@@ -59,43 +60,66 @@ public class MainForm : Form
 
     private void BuildUi()
     {
-        var split = new SplitContainer
-        {
-            Dock = DockStyle.Fill,
-            FixedPanel = FixedPanel.Panel1,
-            SplitterDistance = 265,
-            IsSplitterFixed = true,
-            BackColor = Color.FromArgb(226, 232, 240)
-        };
-        Controls.Add(split);
-
-        // ===== LEFT SIDEBAR =====
+        // Avoid SplitContainer.SplitterDistance clamping bug on High-DPI Windows!
+        // Use DockStyle.Left sidebar + DockStyle.Fill main TabControl.
         var side = new Panel
         {
-            Dock = DockStyle.Fill,
+            Dock = DockStyle.Left,
+            Width = 300,
             BackColor = Color.White,
-            Padding = new Padding(16)
+            Padding = new Padding(16),
+            AutoScroll = true
         };
-        split.Panel1.Controls.Add(side);
+
+        var divider = new Panel
+        {
+            Dock = DockStyle.Left,
+            Width = 1,
+            BackColor = Color.FromArgb(226, 232, 240)
+        };
+
+        var tabs = new TabControl
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Point(14, 6)
+        };
+
+        // WinForms dock order: Fill first, then Left divider, then Left sidebar
+        Controls.Add(tabs);
+        Controls.Add(divider);
+        Controls.Add(side);
+
+        // ===== LEFT SIDEBAR (DPI-safe vertical FlowLayoutPanel) =====
+        var sideFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false
+        };
+        side.Controls.Add(sideFlow);
+
+        const int sideInnerW = 260;
 
         var titleLbl = new Label
         {
             Text = "灵犀隔空 AirBridge",
-            Font = new Font("Microsoft YaHei UI", 14f, FontStyle.Bold),
+            Font = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(15, 23, 42),
             AutoSize = true,
-            Location = new Point(16, 16)
+            Margin = new Padding(0, 0, 0, 4)
         };
-        side.Controls.Add(titleLbl);
+        sideFlow.Controls.Add(titleLbl);
 
         _statusLabel = new Label
         {
             Text = "● 正在启动局域网服务...",
             ForeColor = Color.FromArgb(22, 163, 74),
             AutoSize = true,
-            Location = new Point(16, 48)
+            Margin = new Padding(0, 0, 0, 12)
         };
-        side.Controls.Add(_statusLabel);
+        sideFlow.Controls.Add(_statusLabel);
 
         var qrHint = new Label
         {
@@ -103,66 +127,102 @@ public class MainForm : Form
             Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
             ForeColor = Color.FromArgb(100, 116, 139),
             AutoSize = true,
-            Location = new Point(16, 82)
+            Margin = new Padding(0, 0, 0, 6)
         };
-        side.Controls.Add(qrHint);
+        sideFlow.Controls.Add(qrHint);
 
+        var qrHost = new Panel
+        {
+            Width = sideInnerW,
+            Height = 186,
+            Margin = new Padding(0, 0, 0, 8)
+        };
         _qrBox = new PictureBox
         {
-            Location = new Point(32, 106),
-            Size = new Size(190, 190),
+            Size = new Size(180, 180),
+            Location = new Point((sideInnerW - 180) / 2, 2),
             SizeMode = PictureBoxSizeMode.Zoom,
             BackColor = Color.White,
             BorderStyle = BorderStyle.FixedSingle
         };
-        side.Controls.Add(_qrBox);
+        qrHost.Controls.Add(_qrBox);
+        sideFlow.Controls.Add(qrHost);
 
         _urlBox = new TextBox
         {
-            Location = new Point(16, 308),
-            Width = 228,
+            Width = sideInnerW,
             ReadOnly = true,
             Font = new Font("Consolas", 9.5f),
-            BackColor = Color.FromArgb(241, 245, 249)
+            BackColor = Color.FromArgb(241, 245, 249),
+            Margin = new Padding(0, 0, 0, 8)
         };
-        side.Controls.Add(_urlBox);
+        sideFlow.Controls.Add(_urlBox);
 
-        var copyUrlBtn = MakeButton("复制直连地址", 16, 342, 110, 32, Color.FromArgb(10, 132, 255), Color.White);
+        var btnPair = new TableLayoutPanel
+        {
+            Width = sideInnerW,
+            Height = 36,
+            ColumnCount = 2,
+            RowCount = 1,
+            Margin = new Padding(0, 0, 0, 8)
+        };
+        btnPair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+        btnPair.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
+
+        var copyUrlBtn = MakeButton("复制直连地址", 0, 0, 120, 32, Color.FromArgb(10, 132, 255), Color.White);
+        copyUrlBtn.Dock = DockStyle.Fill;
+        copyUrlBtn.Margin = new Padding(0, 0, 4, 0);
         copyUrlBtn.Click += (_, _) =>
         {
             SafeCopyClipboard(_store.BestUrl);
             ShowBalloon("灵犀隔空", $"已复制局域网地址：{_store.BestUrl}");
         };
-        side.Controls.Add(copyUrlBtn);
 
-        var openDirBtn = MakeButton("接收目录", 134, 342, 110, 32, Color.FromArgb(226, 232, 240), Color.FromArgb(15, 23, 42));
+        var openDirBtn = MakeButton("接收目录", 0, 0, 120, 32, Color.FromArgb(226, 232, 240), Color.FromArgb(15, 23, 42));
+        openDirBtn.Dock = DockStyle.Fill;
+        openDirBtn.Margin = new Padding(4, 0, 0, 0);
         openDirBtn.Click += (_, _) =>
         {
             try { Process.Start(new ProcessStartInfo(_store.DownloadsDir) { UseShellExecute = true }); } catch { }
         };
-        side.Controls.Add(openDirBtn);
 
-        var refreshBtn = MakeButton("刷新广播并搜索手机", 16, 384, 228, 32, Color.FromArgb(239, 246, 255), Color.FromArgb(10, 132, 255));
+        btnPair.Controls.Add(copyUrlBtn, 0, 0);
+        btnPair.Controls.Add(openDirBtn, 1, 0);
+        sideFlow.Controls.Add(btnPair);
+
+        var refreshBtn = MakeButton("刷新广播并搜索手机", 0, 0, sideInnerW, 34, Color.FromArgb(239, 246, 255), Color.FromArgb(10, 132, 255));
+        refreshBtn.Margin = new Padding(0, 0, 0, 12);
         refreshBtn.Click += (_, _) =>
         {
             _engine.RefreshIp();
             _engine.BroadcastNow();
             RefreshAllUi();
         };
-        side.Controls.Add(refreshBtn);
+        sideFlow.Controls.Add(refreshBtn);
 
         var optGroup = new GroupBox
         {
             Text = "自动化设置",
-            Location = new Point(16, 430),
-            Size = new Size(228, 130)
+            Width = sideInnerW,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(10, 8, 10, 10),
+            Margin = new Padding(0, 0, 0, 10)
+        };
+        var optFlow = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false
         };
         _autoOpenUrlChk = new CheckBox
         {
             Text = "收到网址自动在浏览器弹开",
             Checked = _store.Settings.AutoOpenUrls,
             AutoSize = true,
-            Location = new Point(12, 26)
+            Margin = new Padding(0, 2, 0, 4)
         };
         _autoOpenUrlChk.CheckedChanged += (_, _) => _store.UpdateSettings(s => s.AutoOpenUrls = _autoOpenUrlChk.Checked);
 
@@ -171,7 +231,7 @@ public class MainForm : Form
             Text = "收到文字自动写入剪贴板",
             Checked = _store.Settings.AutoCopyText,
             AutoSize = true,
-            Location = new Point(12, 58)
+            Margin = new Padding(0, 2, 0, 4)
         };
         _autoCopyChk.CheckedChanged += (_, _) => _store.UpdateSettings(s => s.AutoCopyText = _autoCopyChk.Checked);
 
@@ -180,31 +240,25 @@ public class MainForm : Form
             Text = "收发时弹出桌面通知",
             Checked = _store.Settings.ShowNotifications,
             AutoSize = true,
-            Location = new Point(12, 90)
+            Margin = new Padding(0, 2, 0, 2)
         };
         _notifyChk.CheckedChanged += (_, _) => _store.UpdateSettings(s => s.ShowNotifications = _notifyChk.Checked);
 
-        optGroup.Controls.AddRange(new Control[] { _autoOpenUrlChk, _autoCopyChk, _notifyChk });
-        side.Controls.Add(optGroup);
+        optFlow.Controls.AddRange(new Control[] { _autoOpenUrlChk, _autoCopyChk, _notifyChk });
+        optGroup.Controls.Add(optFlow);
+        sideFlow.Controls.Add(optGroup);
 
         var tipLbl = new Label
         {
-            Text = "提示：首次运行如弹出 Windows 防火墙，请允许「专用网络」访问。关闭窗口将最小化到右下角托盘继续待命。",
+            Text = "提示：首次运行如弹出防火墙，请允许「专用网络」。关闭窗口将最小化到右下角托盘继续待命。",
             ForeColor = Color.FromArgb(100, 116, 139),
             Font = new Font("Microsoft YaHei UI", 8f),
-            Location = new Point(16, 570),
-            Size = new Size(228, 60)
+            AutoSize = true,
+            MaximumSize = new Size(sideInnerW, 0)
         };
-        side.Controls.Add(tipLbl);
+        sideFlow.Controls.Add(tipLbl);
 
         // ===== RIGHT TABS =====
-        var tabs = new TabControl
-        {
-            Dock = DockStyle.Fill,
-            Padding = new Point(14, 6)
-        };
-        split.Panel2.Controls.Add(tabs);
-
         var tabSend = new TabPage("隔空传输") { BackColor = Color.FromArgb(244, 246, 250), Padding = new Padding(14) };
         var tabHistory = new TabPage("传输记录") { BackColor = Color.FromArgb(244, 246, 250), Padding = new Padding(14) };
         var tabContacts = new TabPage("我的联络人") { BackColor = Color.FromArgb(244, 246, 250), Padding = new Padding(14) };
