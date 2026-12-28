@@ -93,6 +93,13 @@ enum WebClientHtml {
       <div class="pill"><span class="dot" id="dot"></span><span id="conn">连接中</span></div>
     </div>
 
+    <div id="androidAppBar" class="card hidden" style="padding:12px 16px;">
+      <div class="btn-row" style="align-items:center;">
+        <span class="muted grow" style="color:var(--text);">已安装安卓「灵犀隔空」App？一键直连此 Mac（免输 IP）</span>
+        <a id="openAndroidAppLink" class="btn primary sm" href="#">在 App 中打开</a>
+      </div>
+    </div>
+
     <div class="card">
       <div class="title">
         <span>发给 <span id="macName">Mac</span></span>
@@ -291,6 +298,13 @@ enum WebClientHtml {
         body: JSON.stringify({ text: t })
       });
       if (r.ok) { $('txt').value = ''; toast('已发送到 Mac！'); } else toast('发送失败');
+    }
+
+    if (isAndroid) {
+      const host = location.hostname;
+      const port = location.port || '8766';
+      $('openAndroidAppLink').href = `airbridge://connect?host=${encodeURIComponent(host)}&port=${encodeURIComponent(port)}`;
+      $('androidAppBar').classList.remove('hidden');
     }
 
     const fi = $('fileInput');
