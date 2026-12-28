@@ -12,9 +12,13 @@ import com.airbridge.app.model.NearbyPeerKind
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.json.JSONObject
 import java.io.OutputStream
 import java.net.DatagramPacket
@@ -40,6 +44,7 @@ class LanDiscoveryManager(
     private var udpSocket: DatagramSocket? = null
     private var udpListenJob: Job? = null
     private var udpProbeJob: Job? = null
+    private var subnetScanJob: Job? = null
     private var pruneJob: Job? = null
     private var nsdManager: NsdManager? = null
     private val activeListeners = mutableListOf<NsdManager.DiscoveryListener>()
@@ -49,6 +54,7 @@ class LanDiscoveryManager(
         repository.updateRuntimeState { it.copy(isScanningLan = true) }
         startUdpDiscovery()
         startNsdBrowsers()
+        triggerSubnetScan()
         pruneJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
                 delay(10_000L)
@@ -62,6 +68,8 @@ class LanDiscoveryManager(
         udpListenJob = null
         udpProbeJob?.cancel()
         udpProbeJob = null
+        subnetScanJob?.cancel()
+        subnetScanJob = null
         pruneJob?.cancel()
         pruneJob = null
         runCatching { udpSocket?.close() }
@@ -74,8 +82,88 @@ class LanDiscoveryManager(
         scope.launch(Dispatchers.IO) {
             sendUdpDiscoveryProbe()
         }
+        triggerSubnetScan()
         stopNsdBrowsers()
         startNsdBrowsers()
+    }
+
+    /**
+     * Automatically sweeps the current /24 LAN subnet on TCP port 8766 (plus saved contacts' last IPs)
+     * in ~1 second so Android discovers Windows/Mac PCs automatically with ZERO manual IP typing,
+     * even when a router or firewall blocks UDP broadcasts!
+     */
+    private fun triggerSubnetScan() {
+        subnetScanJob?.cancel()
+        subnetScanJob = scope.launch(Dispatchers.IO) {
+            val myIps = NetworkUtils.getLocalIpv4Addresses()
+            val gate = Semaphore(64)
+
+            // 1. Immediately probe saved contacts' last known IPs (covers cross-subnet router setups too!)
+            val savedJobs = repository.contacts.value
+                .filter { !it.lastIp.isNullOrBlank() && it.lastIp !in myIps }
+                .map { contact ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit {
+                            val peer = probePcHost(contact.lastIp!!, contact.peerPort ?: 8766, timeoutMs = 450)
+                            if (peer != null) {
+                                repository.upsertNearbyPeer(
+                                    peer.copy(
+                                        id = contact.id,
+                                        name = contact.name,
+                                        token = contact.token,
+                                        isTrustedContact = true,
+                                        contactId = contact.id
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
+            savedJobs.awaitAll()
+
+            // 2. Parallel fast TCP probe across current /24 subnet on port 8766
+            val primaryIp = myIps.firstOrNull() ?: return@launch
+            val parts = primaryIp.split('.')
+            if (parts.size != 4) return@launch
+            val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
+
+            val jobs = (1..254).mapNotNull { hostOctet ->
+                val ip = "$prefix.$hostOctet"
+                if (ip in myIps) return@mapNotNull null
+                async(Dispatchers.IO) {
+                    gate.withPermit {
+                        if (!isActive) return@withPermit
+                        val sock = java.net.Socket()
+                        val open = try {
+                            sock.connect(InetSocketAddress(ip, 8766), 350)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        } finally {
+                            runCatching { sock.close() }
+                        }
+                        if (open) {
+                            val peer = probePcHost(ip, 8766, timeoutMs = 1500)
+                            if (peer != null) {
+                                val existing = repository.findContactByPeerIdOrIp(peer.id, ip)
+                                repository.upsertNearbyPeer(
+                                    if (existing != null) {
+                                        peer.copy(
+                                            id = existing.id,
+                                            name = existing.name,
+                                            token = existing.token,
+                                            isTrustedContact = true,
+                                            contactId = existing.id
+                                        )
+                                    } else peer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            jobs.awaitAll()
+        }
     }
 
     private fun startUdpDiscovery() {
@@ -254,13 +342,13 @@ class LanDiscoveryManager(
         /**
          * Directly pushes a local Android Uri straight to a discovered macOS AirBridge agent over LAN HTTP.
          */
-        fun probePcHost(ip: String, port: Int = 8766): NearbyPeer? {
+        fun probePcHost(ip: String, port: Int = 8766, timeoutMs: Int = 5_000): NearbyPeer? {
             return try {
                 val url = URL("http://$ip:$port/ping")
                 val conn = (url.openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 5_000
-                    readTimeout = 5_000
+                    connectTimeout = timeoutMs
+                    readTimeout = timeoutMs
                 }
                 try {
                     if (conn.responseCode !in 200..299) return null
