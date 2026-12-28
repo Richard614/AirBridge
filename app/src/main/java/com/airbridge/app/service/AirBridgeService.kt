@@ -142,7 +142,9 @@ class AirBridgeService : Service() {
         WifiNetworkBinder.refreshAndBindProcess(this)
         val repo = (application as AirBridgeApp).repository
         val settings = repo.settings.value
-        val ips = NetworkUtils.getLocalIpv4Addresses()
+        val ifaces = NetworkUtils.getLocalInterfaces()
+        val ips = ifaces.map { it.ip }
+        val labels = ifaces.associate { it.ip to it.label }
         val primary = ips.firstOrNull()
         val prevIp = repo.runtimeState.value.primaryIp
 
@@ -152,8 +154,10 @@ class AirBridgeService : Service() {
                 mdnsActive = mdnsResponder.isResponderActive,
                 isVpnActive = WifiNetworkBinder.isVpnDetected,
                 isWifiBypassActive = WifiNetworkBinder.isBoundToWifi,
+                isHotspotActive = ifaces.any { info -> info.isHotspot },
                 primaryIp = primary,
                 allIps = ips,
+                interfaceLabels = labels,
                 port = settings.port,
                 mdnsHost = settings.mdnsHost,
                 lastError = if (primary == null) "未检测到局域网或热点 IP，请连接 Wi-Fi 或开启个人热点" else null

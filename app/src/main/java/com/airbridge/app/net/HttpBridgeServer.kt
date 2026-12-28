@@ -708,7 +708,7 @@ class HttpBridgeServer(
         output: OutputStream
     ) {
         val item = repository.getTransferById(itemId)
-        if (item == null || item.contactId != identity.id) {
+        if (item == null || (item.contactId != identity.id && item.contactId != "*" && item.direction != TransferDirection.OUTGOING)) {
             writeError(output, 404, "文件不存在或已被清理")
             return
         }

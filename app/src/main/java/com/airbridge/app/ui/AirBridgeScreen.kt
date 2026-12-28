@@ -323,9 +323,10 @@ fun AirBridgeScreen(
                             fontWeight = FontWeight.Bold
                         )
                         val subtitleText = buildString {
+                            if (runtimeState.isHotspotActive) append("热点 · ")
                             append(runtimeState.ipUrl ?: "未连接 Wi-Fi / 热点")
                             if (runtimeState.isVpnActive) {
-                                append(" · VPN 兼容模式")
+                                append(" · VPN 已开")
                             }
                         }
                         Text(
@@ -1443,20 +1444,26 @@ private fun DirectConnectDialog(
     onCopyUrl: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    // Default to 100%-reachable direct LAN IP URL (fixes blank page when router blocks .local mDNS!)
-    var useMdns by remember { mutableStateOf(false) }
-    val targetUrl = if (useMdns) runtimeState.mdnsUrl else runtimeState.bestReachableUrl
+    val ipOptions = runtimeState.allIps.ifEmpty { listOfNotNull(runtimeState.primaryIp) }
+    var selectedIdx by remember(ipOptions) { mutableIntStateOf(0) }
+    val selectedIp = ipOptions.getOrNull(selectedIdx)
+    val targetUrl = selectedIp?.let { "http://$it:${runtimeState.port}" } ?: runtimeState.mdnsUrl
+    val selectedLabel = selectedIp?.let { runtimeState.interfaceLabels[it] ?: "局域网" } ?: ".local"
     val qrBitmap = remember(targetUrl) { NetworkUtils.generateQrBitmap(targetUrl, 520) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("局域网直连地址（免配对码）") },
+        title = { Text("手机直连地址（$selectedLabel）") },
         text = {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = "在 iPhone / Mac 浏览器打开下方地址（或扫码），无需输入任何配对码，打开即自动出现在首页「附近设备」里直接互传！",
+                    text = if (runtimeState.isVpnActive) {
+                        "⚠️ 检测到本机正开着 VPN：无电脑纯手机直连/开热点时，请先临时关闭本机 VPN（或在 VPN 里放行「灵犀隔空」），否则 iPhone 连不进来。"
+                    } else {
+                        "在 iPhone Safari 打开下方地址（或用系统相机扫码），打开即自动上线直接互传！"
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (runtimeState.isVpnActive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(12.dp))
                 Surface(shape = RoundedCornerShape(16.dp), color = Color.White, shadowElevation = 2.dp) {
@@ -1475,16 +1482,15 @@ private fun DirectConnectDialog(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold
                 )
-                Spacer(Modifier.height(6.dp))
-                AssistChip(
-                    onClick = { useMdns = !useMdns },
-                    label = {
-                        Text(
-                            if (useMdns) "当前：.local 域名（建议切回直连 IP）"
-                            else "当前：直连 IP（推荐，100% 不白屏）"
-                        )
-                    }
-                )
+                if (ipOptions.size > 1) {
+                    Spacer(Modifier.height(8.dp))
+                    AssistChip(
+                        onClick = { selectedIdx = (selectedIdx + 1) % ipOptions.size },
+                        label = {
+                            Text("切换网卡 ($selectedLabel · ${selectedIdx + 1}/${ipOptions.size})")
+                        }
+                    )
+                }
             }
         },
         confirmButton = {
