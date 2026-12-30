@@ -161,7 +161,12 @@ final class RemoteTunnelManager: ObservableObject {
 
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let data = handle.availableData
-            guard !data.isEmpty, let chunk = String(data: data, encoding: .utf8), let self = self else { return }
+            if data.isEmpty {
+                // Must clear handler on EOF or GCD will spin at 100% CPU!
+                handle.readabilityHandler = nil
+                return
+            }
+            guard let chunk = String(data: data, encoding: .utf8), let self = self else { return }
 
             var matchedUrl: String? = nil
             if let regex = urlRegex {

@@ -19,6 +19,7 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     @Published var activeDisplayIndex: Int = 0
 
     private let captureQueue = DispatchQueue(label: "com.airbridge.mac.capture", qos: .userInitiated)
+    private let streamQueue = DispatchQueue(label: "com.airbridge.mac.stream.lifecycle", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let frameLock = NSLock()
 
@@ -28,13 +29,12 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     private var currentUsePng: Bool = false
     private var latestJpeg: Data? = nil
     private var latestMime: String = "image/jpeg"
-    private var latestPixelBuffer: CVPixelBuffer? = nil
     private var latestSeq: UInt64 = 0
     private var latestScreenW: Int = 1920
     private var latestScreenH: Int = 1080
     private var lastViewerAccess: Date = .distantPast
     private var isStartingStream = false
-    private var captureRetryAfter: Date = .distantPast
+    private var captureBlockedByError = false
     private var idleTimer: DispatchSourceTimer?
 
     private var sleepAssertionId: IOPMAssertionID = 0
@@ -49,20 +49,27 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     // MARK: - Permissions
 
     func refreshPermissions() {
-        let ax = AXIsProcessTrusted()
-        let sc = CGPreflightScreenCaptureAccess()
-        var count: UInt32 = 0
-        CGGetActiveDisplayList(0, nil, &count)
-        DispatchQueue.main.async {
-            self.hasAccessibility = ax
-            self.hasScreenRecording = sc
-            self.displayCount = max(1, Int(count))
+        DispatchQueue.global(qos: .utility).async {
+            let ax = AXIsProcessTrusted()
+            let sc = CGPreflightScreenCaptureAccess()
+            var count: UInt32 = 0
+            CGGetActiveDisplayList(0, nil, &count)
+            self.frameLock.lock()
+            self.captureBlockedByError = false
+            self.frameLock.unlock()
+            DispatchQueue.main.async {
+                self.hasAccessibility = ax
+                if sc { self.hasScreenRecording = true }
+                self.displayCount = max(1, Int(count))
+            }
         }
     }
 
     func requestAccessibilityPermission() {
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
         }
@@ -70,7 +77,9 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     }
 
     func requestScreenRecordingPermission() {
-        _ = CGRequestScreenCaptureAccess()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = CGRequestScreenCaptureAccess()
+        }
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
@@ -79,20 +88,28 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
     func resetStalePermissions() {
         stopCaptureStream()
-        for service in ["ScreenCapture", "Accessibility"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            p.arguments = ["reset", service, "com.airbridge.mac"]
-            try? p.run()
-            p.waitUntilExit()
-        }
-        frameLock.lock()
-        captureRetryAfter = .distantPast
-        lastCaptureError = nil
-        frameLock.unlock()
-        refreshPermissions()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
+        DispatchQueue.global(qos: .userInitiated).async {
+            for service in ["ScreenCapture", "Accessibility"] {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+                p.arguments = ["reset", service, "com.airbridge.mac"]
+                try? p.run()
+                let deadline = Date().addingTimeInterval(3.0)
+                while p.isRunning && Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+                if p.isRunning { p.terminate() }
+            }
+            self.frameLock.lock()
+            self.captureBlockedByError = false
+            self.lastCaptureError = nil
+            self.frameLock.unlock()
+            self.refreshPermissions()
+            DispatchQueue.main.async {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
         }
     }
 
@@ -127,28 +144,21 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     // MARK: - Hardware Screen Capture (ScreenCaptureKit)
 
     func fetchLatestFrame(targetWidth: Int, quality: Double, usePng: Bool, sinceSeq: UInt64) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
-        // Silent preflight FIRST — NEVER invoke ScreenCaptureKit if unauthorized, preventing infinite macOS permission popup loops!
-        if !CGPreflightScreenCaptureAccess() {
-            DispatchQueue.main.async { self.hasScreenRecording = false }
-            return (nil, "image/jpeg", latestSeq, latestScreenW, latestScreenH, "Mac 端「屏幕录制」权限尚未对当前新版生效：请在 Mac「远程控制」页点「一键重置旧权限」，在系统设置里重新勾选「灵犀隔空」并重启一次 App。")
-        }
-
         let clampedW = max(960, min(3200, targetWidth))
         let clampedQ = max(0.40, min(0.98, quality))
 
         frameLock.lock()
         lastViewerAccess = Date()
-        let inCooldown = Date() < captureRetryAfter
-        let needRestart = !inCooldown && ((stream == nil && !isStartingStream) || currentStreamWidth != clampedW)
+        let blocked = captureBlockedByError
         let encodeChanged = (abs(currentQuality - clampedQ) > 0.01) || (currentUsePng != usePng)
+        let needRestart = !blocked && ((stream == nil && !isStartingStream) || currentStreamWidth != clampedW || encodeChanged)
         currentQuality = clampedQ
         currentUsePng = usePng
-        let cachedPb = latestPixelBuffer
         frameLock.unlock()
 
         if needRestart {
             startCaptureStream(targetWidth: clampedW, displayIndex: activeDisplayIndex)
-            let deadline = Date().addingTimeInterval(1.4)
+            let deadline = Date().addingTimeInterval(1.6)
             while Date() < deadline {
                 frameLock.lock()
                 let hasFrame = latestJpeg != nil && latestSeq > sinceSeq
@@ -156,15 +166,6 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
                 frameLock.unlock()
                 if hasFrame || err != nil { break }
                 Thread.sleep(forTimeInterval: 0.04)
-            }
-        } else if encodeChanged, let pb = cachedPb {
-            // Re-encode the latest captured frame immediately so switching quality/PNG sharpens even on a static desktop!
-            if let encoded = encodePixelBuffer(pb, quality: clampedQ, usePng: usePng) {
-                frameLock.lock()
-                latestJpeg = encoded.data
-                latestMime = encoded.mime
-                latestSeq &+= 1
-                frameLock.unlock()
             }
         }
 
@@ -177,6 +178,17 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             return (data, latestMime, latestSeq, latestScreenW, latestScreenH, nil)
         }
         return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, nil)
+    }
+
+    func retryCaptureAfterWake() {
+        frameLock.lock()
+        captureBlockedByError = false
+        lastCaptureError = nil
+        latestJpeg = nil
+        let w = currentStreamWidth
+        frameLock.unlock()
+        stopCaptureStream()
+        startCaptureStream(targetWidth: w, displayIndex: activeDisplayIndex)
     }
 
     private func encodePixelBuffer(_ pixelBuffer: CVPixelBuffer, quality: Double, usePng: Bool) -> (data: Data, mime: String)? {
@@ -210,111 +222,118 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     }
 
     private func startCaptureStream(targetWidth: Int, displayIndex: Int) {
-        frameLock.lock()
-        if isStartingStream {
-            frameLock.unlock()
-            return
-        }
-        isStartingStream = true
-        currentStreamWidth = targetWidth
-        lastCaptureError = nil
-        let oldStream = stream
-        stream = nil
-        frameLock.unlock()
-
-        if let old = oldStream {
-            old.stopCapture { _ in }
-        }
-
-        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+        streamQueue.async { [weak self] in
             guard let self = self else { return }
-            if let error = error {
-                self.frameLock.lock()
-                self.isStartingStream = false
-                self.captureRetryAfter = Date().addingTimeInterval(12)
-                self.lastCaptureError = "无法捕获屏幕：请在 Mac「远程控制」页点「一键重置旧权限」，在系统设置里重新勾选「灵犀隔空」后重启 App (\(error.localizedDescription))"
-                self.frameLock.unlock()
-                self.refreshPermissions()
-                return
-            }
-
-            guard let displays = content?.displays, !displays.isEmpty else {
-                self.frameLock.lock()
-                self.isStartingStream = false
-                self.lastCaptureError = "未检测到可用显示器（若 Mac mini 息屏，请先点「唤醒屏幕」）"
+            self.frameLock.lock()
+            if self.isStartingStream {
                 self.frameLock.unlock()
                 return
             }
+            self.isStartingStream = true
+            self.currentStreamWidth = targetWidth
+            self.lastCaptureError = nil
+            let oldStream = self.stream
+            self.stream = nil
+            self.frameLock.unlock()
 
-            let idx = min(max(0, displayIndex), displays.count - 1)
-            let display = displays[idx]
-            DispatchQueue.main.async {
-                self.displayCount = displays.count
-                self.activeDisplayIndex = idx
-                self.hasScreenRecording = true
+            if let old = oldStream {
+                old.stopCapture { _ in }
             }
 
-            let aspect = Double(display.height) / max(1.0, Double(display.width))
-            // Respect actual physical Retina pixel width so text stays razor sharp without wasteful upscaling
-            let physicalW: Int = {
-                if let mode = CGDisplayCopyDisplayMode(display.displayID) {
-                    return max(display.width, mode.pixelWidth)
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+                guard let self = self else { return }
+                if let error = error {
+                    self.frameLock.lock()
+                    self.isStartingStream = false
+                    self.captureBlockedByError = true
+                    self.lastCaptureError = "录屏启动受限（已自动暂停重试防弹窗）：请确认 Mac 已勾选「屏幕录制」并重启过 App，然后点下方「唤醒并重连画面」。(\(error.localizedDescription))"
+                    self.frameLock.unlock()
+                    DispatchQueue.main.async { self.hasScreenRecording = false }
+                    return
                 }
-                return display.width * 2
-            }()
-            let outW = min(targetWidth, max(1280, physicalW)) & ~1
-            let outH = max(360, Int((Double(outW) * aspect).rounded()) & ~1)
 
-            let filter = SCContentFilter(display: display, excludingWindows: [])
-            let cfg = SCStreamConfiguration()
-            cfg.width = outW
-            cfg.height = outH
-            cfg.scalesToFit = true
-            cfg.colorSpaceName = CGColorSpace.sRGB
-            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 12)
-            cfg.queueDepth = 3
-            cfg.showsCursor = true
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA
-
-            let newStream = SCStream(filter: filter, configuration: cfg, delegate: self)
-            do {
-                try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
-            } catch {
-                self.frameLock.lock()
-                self.isStartingStream = false
-                self.lastCaptureError = "初始化屏幕流失败：\(error.localizedDescription)"
-                self.frameLock.unlock()
-                return
-            }
-
-            newStream.startCapture { err in
-                self.frameLock.lock()
-                self.isStartingStream = false
-                if let err = err {
-                    self.lastCaptureError = "启动录屏失败：\(err.localizedDescription)"
-                    self.stream = nil
-                } else {
-                    self.stream = newStream
-                    self.lastCaptureError = nil
+                guard let displays = content?.displays, !displays.isEmpty else {
+                    self.frameLock.lock()
+                    self.isStartingStream = false
+                    self.lastCaptureError = "未检测到可用显示器（若 Mac mini 息屏，请先点「唤醒并重连画面」）"
+                    self.frameLock.unlock()
+                    return
                 }
-                self.frameLock.unlock()
+
+                let idx = min(max(0, displayIndex), displays.count - 1)
+                let display = displays[idx]
                 DispatchQueue.main.async {
-                    self.isCapturing = (err == nil)
+                    self.displayCount = displays.count
+                    self.activeDisplayIndex = idx
+                    self.hasScreenRecording = true
+                }
+
+                let aspect = Double(display.height) / max(1.0, Double(display.width))
+                let physicalW: Int = {
+                    if let mode = CGDisplayCopyDisplayMode(display.displayID) {
+                        return max(display.width, mode.pixelWidth)
+                    }
+                    return display.width * 2
+                }()
+                let outW = min(targetWidth, max(1280, physicalW)) & ~1
+                let outH = max(360, Int((Double(outW) * aspect).rounded()) & ~1)
+
+                let filter = SCContentFilter(display: display, excludingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.width = outW
+                cfg.height = outH
+                cfg.scalesToFit = true
+                cfg.colorSpaceName = CGColorSpace.sRGB
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 12)
+                cfg.queueDepth = 3
+                cfg.showsCursor = true
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+
+                let newStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+                do {
+                    try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.captureQueue)
+                } catch {
+                    self.frameLock.lock()
+                    self.isStartingStream = false
+                    self.lastCaptureError = "初始化屏幕流失败：\(error.localizedDescription)"
+                    self.frameLock.unlock()
+                    return
+                }
+
+                newStream.startCapture { err in
+                    self.frameLock.lock()
+                    self.isStartingStream = false
+                    if let err = err {
+                        self.captureBlockedByError = true
+                        self.lastCaptureError = "启动录屏失败：\(err.localizedDescription)"
+                        self.stream = nil
+                    } else {
+                        self.stream = newStream
+                        self.lastCaptureError = nil
+                        self.captureBlockedByError = false
+                    }
+                    self.frameLock.unlock()
+                    DispatchQueue.main.async {
+                        self.isCapturing = (err == nil)
+                    }
                 }
             }
         }
     }
 
     func stopCaptureStream() {
-        frameLock.lock()
-        let active = stream
-        stream = nil
-        isStartingStream = false
-        frameLock.unlock()
+        streamQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.frameLock.lock()
+            let active = self.stream
+            self.stream = nil
+            self.isStartingStream = false
+            self.frameLock.unlock()
 
-        active?.stopCapture { _ in }
-        DispatchQueue.main.async {
-            self.isCapturing = false
+            active?.stopCapture { _ in }
+            DispatchQueue.main.async {
+                self.isCapturing = false
+            }
         }
     }
 
@@ -353,13 +372,13 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         guard let encoded = encodePixelBuffer(pixelBuffer, quality: quality, usePng: usePng) else { return }
 
         frameLock.lock()
-        latestPixelBuffer = pixelBuffer
         latestJpeg = encoded.data
         latestMime = encoded.mime
         latestSeq &+= 1
         latestScreenW = width
         latestScreenH = height
         lastCaptureError = nil
+        captureBlockedByError = false
         frameLock.unlock()
     }
 
@@ -524,7 +543,8 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
         case "wake":
             wakeMacScreen()
-            return (true, "已发送唤醒指令")
+            retryCaptureAfterWake()
+            return (true, "已唤醒 Mac 并重新连接画面")
 
         case "lock":
             // Ctrl + Cmd + Q locks macOS screen reliably on all modern macOS versions
@@ -708,7 +728,14 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         p.standardError = Pipe()
         do {
             try p.run()
-            p.waitUntilExit()
+            let deadline = Date().addingTimeInterval(1.5)
+            while p.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            if p.isRunning {
+                p.terminate()
+                return ""
+            }
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
             return String(data: data, encoding: .utf8) ?? ""
         } catch {

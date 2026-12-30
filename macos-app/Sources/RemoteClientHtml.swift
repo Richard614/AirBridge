@@ -246,7 +246,7 @@ enum RemoteClientHtml {
         <img id="screenImg" alt="Mac 屏幕画面" />
         <div id="screenMsg" class="screen-overlay-msg">
           <div>正在获取 Mac 实时画面...</div>
-          <button id="wakeOverlayBtn" class="primary xs">☀️ 唤醒 Mac 屏幕</button>
+          <button id="wakeOverlayBtn" class="primary xs">☀️ 唤醒并重连画面</button>
         </div>
         <div class="floating-tools">
           <button id="dragModeBtn" title="单指拖拽模式">✋ 拖拽:关</button>
@@ -422,11 +422,12 @@ enum RemoteClientHtml {
           showLock('会话已过期，请重新输入 6 位密码');
           return null;
         }
-        const d = await res.json();
-        if (showFeedback && d.message && d.message !== 'ok') toast(d.message);
+        const d = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+        const tip = d.message || d.error || (!res.ok ? `请求失败 (${res.status})` : '');
+        if (showFeedback && tip && tip !== 'ok') toast(tip);
         return d;
       } catch (_) {
-        if (showFeedback) toast('网络波动，指令发送失败');
+        if (showFeedback) toast('连接断开，请刷新页面或检查网络');
         return null;
       }
     }
@@ -893,8 +894,13 @@ enum RemoteClientHtml {
     };
     $('resetZoomBtn').onclick = () => { zoom = 1; panX = 0; panY = 0; applyZoom(); };
     $('rightClickFab').onclick = () => sendCmd({ type: 'click', button: 'right', count: 1 }, true);
-    $('wakeFab').onclick = () => sendCmd({ type: 'wake' }, true);
-    $('wakeOverlayBtn').onclick = () => sendCmd({ type: 'wake' }, true);
+    async function triggerWakeAndRetry() {
+      toast('正在唤醒 Mac 并重连画面...');
+      lastSeq = 0;
+      await sendCmd({ type: 'wake' }, true);
+    }
+    $('wakeFab').onclick = triggerWakeAndRetry;
+    $('wakeOverlayBtn').onclick = triggerWakeAndRetry;
 
     $('tpLeft').onclick = () => sendCmd({ type: 'click', button: 'left', count: 1 });
     $('tpRight').onclick = () => sendCmd({ type: 'click', button: 'right', count: 1 });
