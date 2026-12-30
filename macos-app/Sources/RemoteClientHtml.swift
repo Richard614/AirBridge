@@ -550,7 +550,7 @@ enum RemoteClientHtml {
             $('screenMsg').classList.remove('hidden');
             $('screenMsg').firstElementChild.textContent = errObj.error || '请在 Mac 授权屏幕录制权限或点击唤醒屏幕';
             updateBadge(false);
-            await new Promise(r => setTimeout(r, 1500));
+            await new Promise(r => setTimeout(r, 4000));
             continue;
           }
           if (res.ok) {

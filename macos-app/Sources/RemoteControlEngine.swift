@@ -34,6 +34,7 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     private var latestScreenH: Int = 1080
     private var lastViewerAccess: Date = .distantPast
     private var isStartingStream = false
+    private var captureRetryAfter: Date = .distantPast
     private var idleTimer: DispatchSourceTimer?
 
     private var sleepAssertionId: IOPMAssertionID = 0
@@ -76,6 +77,25 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { self.refreshPermissions() }
     }
 
+    func resetStalePermissions() {
+        stopCaptureStream()
+        for service in ["ScreenCapture", "Accessibility"] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+            p.arguments = ["reset", service, "com.airbridge.mac"]
+            try? p.run()
+            p.waitUntilExit()
+        }
+        frameLock.lock()
+        captureRetryAfter = .distantPast
+        lastCaptureError = nil
+        frameLock.unlock()
+        refreshPermissions()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     // MARK: - Keep Mac Awake (IOPMAssertion)
 
     func setKeepAwake(_ enabled: Bool) {
@@ -107,12 +127,19 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     // MARK: - Hardware Screen Capture (ScreenCaptureKit)
 
     func fetchLatestFrame(targetWidth: Int, quality: Double, usePng: Bool, sinceSeq: UInt64) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
+        // Silent preflight FIRST — NEVER invoke ScreenCaptureKit if unauthorized, preventing infinite macOS permission popup loops!
+        if !CGPreflightScreenCaptureAccess() {
+            DispatchQueue.main.async { self.hasScreenRecording = false }
+            return (nil, "image/jpeg", latestSeq, latestScreenW, latestScreenH, "Mac 端「屏幕录制」权限尚未对当前新版生效：请在 Mac「远程控制」页点「一键重置旧权限」，在系统设置里重新勾选「灵犀隔空」并重启一次 App。")
+        }
+
         let clampedW = max(960, min(3200, targetWidth))
         let clampedQ = max(0.40, min(0.98, quality))
 
         frameLock.lock()
         lastViewerAccess = Date()
-        let needRestart = (stream == nil && !isStartingStream) || currentStreamWidth != clampedW
+        let inCooldown = Date() < captureRetryAfter
+        let needRestart = !inCooldown && ((stream == nil && !isStartingStream) || currentStreamWidth != clampedW)
         let encodeChanged = (abs(currentQuality - clampedQ) > 0.01) || (currentUsePng != usePng)
         currentQuality = clampedQ
         currentUsePng = usePng
@@ -204,7 +231,8 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             if let error = error {
                 self.frameLock.lock()
                 self.isStartingStream = false
-                self.lastCaptureError = "无法捕获屏幕：请在 Mac「系统设置 → 隐私与安全性 → 屏幕录制」中勾选「灵犀隔空」后重试 (\(error.localizedDescription))"
+                self.captureRetryAfter = Date().addingTimeInterval(12)
+                self.lastCaptureError = "无法捕获屏幕：请在 Mac「远程控制」页点「一键重置旧权限」，在系统设置里重新勾选「灵犀隔空」后重启 App (\(error.localizedDescription))"
                 self.frameLock.unlock()
                 self.refreshPermissions()
                 return

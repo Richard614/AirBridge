@@ -749,6 +749,14 @@ struct ContentView: View {
                             .font(.headline)
                         Spacer()
                         Button {
+                            remoteEngine.resetStalePermissions()
+                            showToast("已清理旧版本权限记录，请在系统设置重新勾选后重启 App")
+                        } label: {
+                            Label("更新后权限失效？一键重置", systemImage: "arrow.counterclockwise")
+                        }
+                        .controlSize(.small)
+
+                        Button {
                             remoteEngine.refreshPermissions()
                             showToast("已刷新权限状态")
                         } label: {
