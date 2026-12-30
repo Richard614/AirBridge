@@ -57,11 +57,15 @@ final class NetworkEngine: NSObject {
 
     func refreshIp() {
         let ip = Self.detectPrimaryLanIp()
+        let tsIp = Self.detectTailscaleIp()
         DispatchQueue.main.async {
             self.store.primaryIp = ip
+            self.store.tailscaleIp = tsIp
             if self.running {
                 if let ip = ip {
                     self.store.statusBanner = "在线 · http://\(ip):\(self.store.settings.port)"
+                } else if let ts = tsIp {
+                    self.store.statusBanner = "Tailscale 5G 在线 · http://\(ts):\(self.store.settings.port)"
                 } else {
                     self.store.statusBanner = "未检测到局域网 IP，请检查 Wi-Fi / 有线网络"
                 }
@@ -362,7 +366,8 @@ final class NetworkEngine: NSObject {
 
         case ("GET", "/api/remote/ping"):
             let authed = store.isValidRemoteToken(req.extractRemoteToken())
-            let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"remoteEnabled\":\(store.settings.remoteControlEnabled ? "true" : "false"),\"isExternal\":\(req.isExternalTunnel ? "true" : "false"),\"authed\":\(authed ? "true" : "false")}"
+            let isTs = Self.isTailscaleIp(remoteIp) || ((req.headers["host"] ?? "").hasPrefix("100."))
+            let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"remoteEnabled\":\(store.settings.remoteControlEnabled ? "true" : "false"),\"isExternal\":\(req.isExternalTunnel ? "true" : "false"),\"isTailscale\":\(isTs ? "true" : "false"),\"authed\":\(authed ? "true" : "false")}"
             sendJson(fd, 200, json)
 
         case ("POST", "/api/remote/auth"):
@@ -1232,6 +1237,39 @@ final class NetworkEngine: NSObject {
             if let url = match.url, let scheme = url.scheme?.lowercased(), (scheme == "http" || scheme == "https") {
                 return url
             }
+        }
+        return nil
+    }
+
+    static func isTailscaleIp(_ ip: String) -> Bool {
+        let parts = ip.split(separator: ".")
+        guard parts.count == 4,
+              let a = Int(parts[0]), let b = Int(parts[1]) else { return false }
+        // Tailscale uses CGNAT 100.64.0.0/10 (100.64.0.0 - 100.127.255.255)
+        return a == 100 && b >= 64 && b <= 127
+    }
+
+    static func detectTailscaleIp() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let iface = cur.pointee
+            let flags = Int32(iface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback, let addrPtr = iface.ifa_addr, addrPtr.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(addrPtr, socklen_t(addrPtr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                    let ip = String(cString: hostBuf)
+                    if isTailscaleIp(ip) {
+                        return ip
+                    }
+                }
+            }
+            ptr = iface.ifa_next
         }
         return nil
     }

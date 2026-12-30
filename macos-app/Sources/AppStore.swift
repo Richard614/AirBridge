@@ -13,6 +13,7 @@ final class AppStore: ObservableObject {
 
     @Published var isServerRunning: Bool = false
     @Published var primaryIp: String? = nil
+    @Published var tailscaleIp: String? = nil
     @Published var bonjourHost: String = ""
     @Published var onlinePeerIds: Set<String> = []
     @Published var statusBanner: String = "正在启动局域网隔空服务..."
@@ -30,6 +31,16 @@ final class AppStore: ObservableObject {
 
     var remoteLanUrl: String {
         "\(bestUrl)/remote"
+    }
+
+    var tailscaleHubUrl: String? {
+        guard let ip = tailscaleIp, !ip.isEmpty else { return nil }
+        return "http://\(ip):\(settings.port)"
+    }
+
+    var tailscaleRemoteUrl: String? {
+        guard let base = tailscaleHubUrl else { return nil }
+        return "\(base)/remote"
     }
 
     var bestUrl: String {

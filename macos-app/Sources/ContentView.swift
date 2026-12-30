@@ -31,6 +31,7 @@ struct ContentView: View {
     @State private var promptCustomName = ""
     @State private var showPinSheet = false
     @State private var draftPin = ""
+    @State private var showCloudflareBackup = false
     @State private var showAdvancedTunnel = false
     @State private var draftTunnelToken = ""
 
@@ -527,57 +528,122 @@ struct ContentView: View {
                     .toggleStyle(.switch)
                 }
 
-                // 1. 5G External Tunnel Card
+                // 1. Primary 5G Permanent Direct Card: Tailscale Mesh (Zero TLS block in China 5G + Fixed URL forever!)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
-                        Label("5G 外网穿透通道（出门远程控 Mac）", systemImage: "globe.asia.australia.fill")
+                        Label("5G 永久远程控制 · Tailscale 专网（推荐）", systemImage: "antenna.radiowaves.left.and.right.circle.fill")
                             .font(.headline)
                         Spacer()
-                        Text(tunnel.publicRemoteUrl != nil ? "5G 在线" : (tunnel.isStarting ? "连接中..." : "未开启"))
+                        Text(store.tailscaleRemoteUrl != nil ? "5G 永久在线" : "待开启 Tailscale")
                             .font(.caption)
                             .fontWeight(.semibold)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3)
-                            .background(Capsule().fill((tunnel.publicRemoteUrl != nil ? Color.green : Color.secondary).opacity(0.18)))
-                            .foregroundColor(tunnel.publicRemoteUrl != nil ? .green : .secondary)
+                            .background(Capsule().fill((store.tailscaleRemoteUrl != nil ? Color.green : Color.orange).opacity(0.18)))
+                            .foregroundColor(store.tailscaleRemoteUrl != nil ? .green : .orange)
                     }
 
-                    Text(tunnel.statusText)
-                        .font(.callout)
-                        .foregroundColor(tunnel.publicRemoteUrl != nil ? .green : .secondary)
+                    if let tsRemote = store.tailscaleRemoteUrl, let tsHub = store.tailscaleHubUrl {
+                        Text("已自动检测到 Tailscale 专属内网 IP（\(store.tailscaleIp ?? "")）。国内 5G 直连零阻断、低延迟，且重启电脑网址永久不变！")
+                            .font(.callout)
+                            .foregroundColor(.green)
 
-                    HStack(spacing: 10) {
-                        if tunnel.cloudflaredPath == nil {
-                            Button {
-                                tunnel.installCloudflared { ok, msg in
-                                    showToast(msg)
-                                    if ok {
-                                        tunnel.start(localPort: store.settings.port, customToken: store.settings.customTunnelToken)
-                                    }
-                                }
-                            } label: {
-                                Label(tunnel.isInstallingBinary ? "正在安装穿透组件..." : "一键安装 5G 穿透组件 (cloudflared)", systemImage: "arrow.down.circle.fill")
+                        HStack(alignment: .center, spacing: 16) {
+                            if let qr = generateQrImage(from: tsRemote) {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 132, height: 132)
+                                    .padding(6)
+                                    .background(Color.white)
+                                    .cornerRadius(10)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(tunnel.isInstallingBinary)
-                        } else if tunnel.isRunning {
-                            Button(role: .destructive) {
-                                tunnel.stop()
-                                showToast("已关闭 5G 外网通道")
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("手机打开 Tailscale 后，扫这个永久 5G 码（建议添加到主屏幕）")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                Text(tsRemote)
+                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                                HStack(spacing: 8) {
+                                    Button {
+                                        copyText(tsRemote)
+                                        showToast("已复制 5G 永久远控链接")
+                                    } label: {
+                                        Label("复制 5G 远控链接", systemImage: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Button {
+                                        copyText(tsHub)
+                                        showToast("已复制 5G 永久传文件链接")
+                                    } label: {
+                                        Label("复制 5G 传文件链接", systemImage: "folder.badge.person.crop")
+                                    }
+                                    .controlSize(.small)
+
+                                    Button {
+                                        NetworkEngine.shared.refreshIp()
+                                        showToast("已刷新网卡状态")
+                                    } label: {
+                                        Label("刷新", systemImage: "arrow.clockwise")
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Text("提示：出门前勾上下方「保持 Mac 不休眠」，手机在外面用 5G 打开 Tailscale 开关，点桌面图标输入 6 位密码即秒连 Mac mini！")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    } else {
+                        Text("未检测到运行中的 Tailscale 虚拟网卡（100.64.x.x）。在 Mac 和手机各装一次免费的 Tailscale 并登录同一个账号，这里就会自动生成永久不变的 5G 专属远控二维码。")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+
+                        HStack(spacing: 10) {
+                            if FileManager.default.fileExists(atPath: "/Applications/Tailscale.app") {
+                                Button {
+                                    NSWorkspace.shared.open(URL(fileURLWithPath: "/Applications/Tailscale.app"))
+                                } label: {
+                                    Label("打开 Tailscale 并登录", systemImage: "play.circle.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+                            } else {
+                                Button {
+                                    copyText("brew install --cask tailscale && open /Applications/Tailscale.app")
+                                    showToast("已复制 Mac 安装命令，粘贴到终端回车即可安装")
+                                } label: {
+                                    Label("复制 Mac 一键安装命令", systemImage: "terminal.fill")
+                                }
+                                .buttonStyle(.borderedProminent)
+
+                                Button {
+                                    if let u = URL(string: "https://tailscale.com/download") {
+                                        NSWorkspace.shared.open(u)
+                                    }
+                                } label: {
+                                    Label("官网下载", systemImage: "safari")
+                                }
+                                .buttonStyle(.bordered)
+                            }
+
+                            Button {
+                                NetworkEngine.shared.refreshIp()
+                                showToast(store.tailscaleIp != nil ? "已检测到 Tailscale：\(store.tailscaleIp!)" : "暂未检测到 Tailscale，请确认已登录并连接")
                             } label: {
-                                Label("关闭 5G 外网通道", systemImage: "stop.circle.fill")
+                                Label("刷新检测 Tailscale", systemImage: "arrow.clockwise")
                             }
                             .buttonStyle(.bordered)
-                        } else {
-                            Button {
-                                tunnel.start(localPort: store.settings.port, customToken: store.settings.customTunnelToken)
-                            } label: {
-                                Label("开启 5G 外网通道（免费 HTTPS）", systemImage: "bolt.horizontal.circle.fill")
-                            }
-                            .buttonStyle(.borderedProminent)
                         }
+                    }
 
-                        Toggle("保持 Mac 不休眠（防出门断连）", isOn: Binding(
+                    Divider()
+
+                    HStack {
+                        Toggle("保持 Mac mini 不休眠（出门 5G 远控必勾）", isOn: Binding(
                             get: { remoteEngine.keepAwakeActive },
                             set: { v in
                                 remoteEngine.setKeepAwake(v)
@@ -588,70 +654,70 @@ struct ContentView: View {
                             }
                         ))
                         .toggleStyle(.checkbox)
+                        Spacer()
                     }
 
-                    if let pubRemote = tunnel.publicRemoteUrl {
-                        Divider()
-                        HStack(alignment: .center, spacing: 16) {
-                            if let qr = generateQrImage(from: pubRemote) {
-                                Image(nsImage: qr)
-                                    .interpolation(.none)
-                                    .resizable()
-                                    .frame(width: 132, height: 132)
-                                    .padding(6)
-                                    .background(Color.white)
-                                    .cornerRadius(10)
-                            }
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text("手机用 5G 扫这个码（或收藏链接到 Safari 桌面）")
-                                    .font(.subheadline)
-                                    .fontWeight(.semibold)
-                                Text(pubRemote)
-                                    .font(.system(size: 12.5, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .padding(8)
-                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
-                                HStack(spacing: 8) {
-                                    Button {
-                                        copyText(pubRemote)
-                                        showToast("已复制 5G 外网远控链接")
-                                    } label: {
-                                        Label("复制 5G 远控链接", systemImage: "doc.on.doc")
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .controlSize(.small)
-
-                                    if let base = tunnel.publicUrl {
-                                        Button {
-                                            copyText(base)
-                                            showToast("已复制 5G 文件互传链接")
-                                        } label: {
-                                            Label("复制 5G 传文件链接", systemImage: "folder.badge.person.crop")
-                                        }
-                                        .controlSize(.small)
-                                    }
-                                }
-                                Text("安全保障：外网访问强制验证下方 6 位 PIN 码（5 次输错自动锁 60 秒）。临时免费链接每次重启会刷新；如需永久固定域名，可在下方填入 Cloudflare 隧道 Token。")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                    }
-
-                    DisclosureGroup("高级选项：配置固定域名隧道 Token（可选）", isExpanded: $showAdvancedTunnel) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("免费临时隧道无需任何账号，重启会换网址；如果你在 Cloudflare Zero Trust 创建了自己的固定域名隧道，粘贴 Token 即可永久固定同一个网址。")
+                    // Secondary backup: Cloudflare Tunnel (collapsed by default so UI stays clean)
+                    DisclosureGroup("备用穿透：Cloudflare 临时/固定隧道（适合海外网络或自有域名）", isExpanded: $showCloudflareBackup) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(tunnel.statusText)
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundColor(tunnel.publicRemoteUrl != nil ? .green : .secondary)
+
+                            HStack(spacing: 10) {
+                                if tunnel.cloudflaredPath == nil {
+                                    Button {
+                                        tunnel.installCloudflared { ok, msg in
+                                            showToast(msg)
+                                            if ok {
+                                                tunnel.start(localPort: store.settings.port, customToken: store.settings.customTunnelToken)
+                                            }
+                                        }
+                                    } label: {
+                                        Label(tunnel.isInstallingBinary ? "正在安装..." : "安装 cloudflared", systemImage: "arrow.down.circle")
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(tunnel.isInstallingBinary)
+                                } else if tunnel.isRunning {
+                                    Button(role: .destructive) {
+                                        tunnel.stop()
+                                        showToast("已关闭 Cloudflare 隧道")
+                                    } label: {
+                                        Label("关闭隧道", systemImage: "stop.circle")
+                                    }
+                                    .controlSize(.small)
+                                } else {
+                                    Button {
+                                        tunnel.start(localPort: store.settings.port, customToken: store.settings.customTunnelToken)
+                                    } label: {
+                                        Label("开启 Cloudflare 隧道", systemImage: "globe")
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+
+                            if let pubRemote = tunnel.publicRemoteUrl {
+                                HStack(spacing: 8) {
+                                    Text(pubRemote)
+                                        .font(.system(size: 11.5, design: .monospaced))
+                                        .textSelection(.enabled)
+                                    Button("复制") {
+                                        copyText(pubRemote)
+                                        showToast("已复制 Cloudflare 远控链接")
+                                    }
+                                    .controlSize(.small)
+                                }
+                            }
+
                             HStack {
-                                SecureField("留空则默认使用免费免账号临时隧道", text: $draftTunnelToken)
+                                SecureField("可选：自定义 Cloudflare 固定域名隧道 Token", text: $draftTunnelToken)
                                     .textFieldStyle(.roundedBorder)
                                     .onAppear { draftTunnelToken = store.settings.customTunnelToken }
                                 Button("保存") {
                                     var s = store.settings
                                     s.customTunnelToken = draftTunnelToken.trimmingCharacters(in: .whitespacesAndNewlines)
                                     store.saveSettings(s)
-                                    showToast(s.customTunnelToken.isEmpty ? "已切回免费免账号临时隧道" : "已保存固定隧道 Token")
+                                    showToast(s.customTunnelToken.isEmpty ? "已切回免费临时隧道" : "已保存固定隧道 Token")
                                 }
                                 .controlSize(.small)
                             }
@@ -809,6 +875,7 @@ struct ContentView: View {
             .padding(22)
         }
         .onAppear {
+            NetworkEngine.shared.refreshIp()
             remoteEngine.refreshPermissions()
             tunnel.refreshBinaryDetection()
         }

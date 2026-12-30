@@ -370,6 +370,7 @@ enum RemoteClientHtml {
     let rToken = localStorage.getItem('ab_remote_tok') || '';
     let mode = 'screen'; // 'screen' | 'trackpad' | 'panel'
     let isExternal = false;
+    let isTailscale = false;
     let keepAwake = false;
     let displayCount = 1;
     let displayIndex = 0;
@@ -453,8 +454,10 @@ enum RemoteClientHtml {
         const d = await res.json();
         if (!d.ok) return showLock('无法连接 Mac 服务');
         isExternal = !!d.isExternal;
+        isTailscale = !!d.isTailscale;
         $('macTitle').textContent = d.deviceName || 'Mac mini';
-        $('lockSub').textContent = (isExternal ? '已通过 5G 加密隧道连上 ' : '已发现局域网 ') + (d.deviceName || 'Mac') + '，请输入 6 位安全密码';
+        const viaLabel = isTailscale ? '已通过 5G 私有专网 (Tailscale) 连上 ' : (isExternal ? '已通过外网隧道连上 ' : '已发现局域网 ');
+        $('lockSub').textContent = viaLabel + (d.deviceName || 'Mac') + '，请输入 6 位安全密码';
         $('qualBtn').textContent = QUALITIES[qIdx].label;
         if (d.authed) {
           if (nextPath && nextPath.startsWith('/')) { location.replace(nextPath); return; }
@@ -543,7 +546,7 @@ enum RemoteClientHtml {
           if (res.status === 401) { showLock('验证已失效，请重新输入密码'); return; }
           if (res.status === 204) {
             updateBadge(true);
-            await new Promise(r => setTimeout(r, 130));
+            await new Promise(r => setTimeout(r, isExternal ? 130 : 75));
             continue;
           }
           if (res.status === 503) {
@@ -579,7 +582,8 @@ enum RemoteClientHtml {
             }
             updateBadge(true);
             const elapsed = performance.now() - t0;
-            const waitMs = Math.max(25, (isExternal ? 95 : 55) - elapsed);
+            const targetGap = isExternal ? 85 : (isTailscale ? 35 : 22);
+            const waitMs = Math.max(12, targetGap - elapsed);
             await new Promise(r => setTimeout(r, waitMs));
           } else {
             updateBadge(false);
@@ -595,9 +599,9 @@ enum RemoteClientHtml {
     function updateBadge(ok) {
       $('dot').className = ok ? 'dot ok' : 'dot';
       const b = $('netBadge');
-      b.className = isExternal ? 'stat-pill ext' : 'stat-pill';
+      b.className = (isTailscale || isExternal) ? 'stat-pill ext' : 'stat-pill';
       if (!ok) { b.textContent = '重连中...'; return; }
-      const prefix = isExternal ? '5G隧道' : '局域网';
+      const prefix = isTailscale ? '5G专网' : (isExternal ? '外网隧道' : '局域网');
       b.textContent = curFps > 0 ? `${prefix} · ${curFps}fps` : `${prefix} · 在线`;
     }
 

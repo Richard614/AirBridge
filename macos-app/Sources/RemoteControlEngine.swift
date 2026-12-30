@@ -284,7 +284,7 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
                 cfg.height = outH
                 cfg.scalesToFit = true
                 cfg.colorSpaceName = CGColorSpace.sRGB
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 12)
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 20)
                 cfg.queueDepth = 3
                 cfg.showsCursor = true
                 cfg.pixelFormat = kCVPixelFormatType_32BGRA
