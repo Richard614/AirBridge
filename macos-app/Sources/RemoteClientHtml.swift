@@ -227,7 +227,7 @@ enum RemoteClientHtml {
         <span id="netBadge" class="stat-pill">连接中</span>
       </div>
       <div class="top-actions">
-        <button id="qualBtn" class="xs">均衡</button>
+        <button id="qualBtn" class="xs primary">高清1080p</button>
         <button id="fsBtn" class="xs">全屏</button>
         <button id="logoutBtn" class="xs danger">锁定</button>
       </div>
@@ -374,13 +374,15 @@ enum RemoteClientHtml {
     let displayCount = 1;
     let displayIndex = 0;
 
-    // Quality presets: [label, width, jpegQuality]
+    // Quality presets: crisp Retina-aware options (default: 高清 1080p even on 5G, plus 2.5K & lossless PNG!)
     const QUALITIES = [
-      { label: '5G省流', w: 960, q: 46 },
-      { label: '均衡', w: 1280, q: 62 },
-      { label: '高清', w: 1680, q: 78 }
+      { label: '省流720p', w: 1280, q: 72, fmt: 'jpg' },
+      { label: '高清1080p', w: 1920, q: 86, fmt: 'jpg' },
+      { label: '超清2.5K', w: 2560, q: 92, fmt: 'jpg' },
+      { label: '原画无损', w: 2560, q: 96, fmt: 'png' }
     ];
-    let qIdx = 1;
+    let qIdx = Math.min(QUALITIES.length - 1, Math.max(0, parseInt(localStorage.getItem('ab_remote_q') || '1', 10)));
+    $('qualBtn').textContent = QUALITIES[qIdx].label;
 
     // Frame streaming state
     let streaming = false;
@@ -452,10 +454,7 @@ enum RemoteClientHtml {
         isExternal = !!d.isExternal;
         $('macTitle').textContent = d.deviceName || 'Mac mini';
         $('lockSub').textContent = (isExternal ? '已通过 5G 加密隧道连上 ' : '已发现局域网 ') + (d.deviceName || 'Mac') + '，请输入 6 位安全密码';
-        if (isExternal) {
-          qIdx = 0; // Default to 5G-friendly quality on external tunnel
-          $('qualBtn').textContent = QUALITIES[qIdx].label;
-        }
+        $('qualBtn').textContent = QUALITIES[qIdx].label;
         if (d.authed) {
           if (nextPath && nextPath.startsWith('/')) { location.replace(nextPath); return; }
           showApp();
@@ -538,7 +537,7 @@ enum RemoteClientHtml {
         const q = QUALITIES[qIdx];
         const t0 = performance.now();
         try {
-          const url = `/api/remote/frame?w=${q.w}&q=${q.q}&since=${lastSeq}&rtoken=${encodeURIComponent(rToken)}`;
+          const url = `/api/remote/frame?w=${q.w}&q=${q.q}&fmt=${q.fmt}&since=${lastSeq}&rtoken=${encodeURIComponent(rToken)}`;
           const res = await fetch(url, { cache: 'no-store' });
           if (res.status === 401) { showLock('验证已失效，请重新输入密码'); return; }
           if (res.status === 204) {
@@ -860,6 +859,7 @@ enum RemoteClientHtml {
 
     $('qualBtn').onclick = () => {
       qIdx = (qIdx + 1) % QUALITIES.length;
+      localStorage.setItem('ab_remote_q', String(qIdx));
       $('qualBtn').textContent = QUALITIES[qIdx].label;
       lastSeq = 0;
       toast(`画质已切为：${QUALITIES[qIdx].label}`);

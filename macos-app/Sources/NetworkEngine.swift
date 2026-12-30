@@ -492,12 +492,13 @@ final class NetworkEngine: NSObject {
     }
 
     private func handleRemoteFrame(_ fd: Int32, req: ParsedRequest) {
-        let w = Int(req.query["w"] ?? "1280") ?? 1280
-        let qInt = Int(req.query["q"] ?? "60") ?? 60
+        let w = Int(req.query["w"] ?? "1920") ?? 1920
+        let qInt = Int(req.query["q"] ?? "86") ?? 86
+        let usePng = (req.query["fmt"] ?? "").lowercased() == "png"
         let since = UInt64(req.query["since"] ?? "0") ?? 0
-        let quality = Double(max(30, min(88, qInt))) / 100.0
+        let quality = Double(max(40, min(98, qInt))) / 100.0
 
-        let frame = RemoteControlEngine.shared.fetchLatestFrame(targetWidth: w, quality: quality, sinceSeq: since)
+        let frame = RemoteControlEngine.shared.fetchLatestFrame(targetWidth: w, quality: quality, usePng: usePng, sinceSeq: since)
         if let err = frame.error {
             sendJson(fd, 503, "{\"ok\":false,\"error\":\"\(AppStore.escapeJson(err))\"}")
             return
@@ -510,7 +511,7 @@ final class NetworkEngine: NSObject {
             ])
             return
         }
-        sendResponse(fd, status: 200, reason: "OK", contentType: "image/jpeg", body: data, extraHeaders: [
+        sendResponse(fd, status: 200, reason: "OK", contentType: frame.mime, body: data, extraHeaders: [
             "Cache-Control": "no-store, no-cache",
             "X-Frame-Seq": "\(frame.seq)",
             "X-Screen-W": "\(frame.w)",

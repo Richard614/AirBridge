@@ -23,12 +23,15 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     private let frameLock = NSLock()
 
     private var stream: SCStream?
-    private var currentStreamWidth: Int = 1280
-    private var currentQuality: Double = 0.60
+    private var currentStreamWidth: Int = 1920
+    private var currentQuality: Double = 0.86
+    private var currentUsePng: Bool = false
     private var latestJpeg: Data? = nil
+    private var latestMime: String = "image/jpeg"
+    private var latestPixelBuffer: CVPixelBuffer? = nil
     private var latestSeq: UInt64 = 0
-    private var latestScreenW: Int = 1280
-    private var latestScreenH: Int = 720
+    private var latestScreenW: Int = 1920
+    private var latestScreenH: Int = 1080
     private var lastViewerAccess: Date = .distantPast
     private var isStartingStream = false
     private var idleTimer: DispatchSourceTimer?
@@ -103,20 +106,22 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
     // MARK: - Hardware Screen Capture (ScreenCaptureKit)
 
-    func fetchLatestFrame(targetWidth: Int, quality: Double, sinceSeq: UInt64) -> (data: Data?, seq: UInt64, w: Int, h: Int, error: String?) {
-        let clampedW = max(640, min(1920, targetWidth))
-        let clampedQ = max(0.30, min(0.88, quality))
+    func fetchLatestFrame(targetWidth: Int, quality: Double, usePng: Bool, sinceSeq: UInt64) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
+        let clampedW = max(960, min(3200, targetWidth))
+        let clampedQ = max(0.40, min(0.98, quality))
 
         frameLock.lock()
         lastViewerAccess = Date()
-        let needRestart = (stream == nil && !isStartingStream) || abs(currentStreamWidth - clampedW) >= 240
+        let needRestart = (stream == nil && !isStartingStream) || currentStreamWidth != clampedW
+        let encodeChanged = (abs(currentQuality - clampedQ) > 0.01) || (currentUsePng != usePng)
         currentQuality = clampedQ
+        currentUsePng = usePng
+        let cachedPb = latestPixelBuffer
         frameLock.unlock()
 
         if needRestart {
             startCaptureStream(targetWidth: clampedW, displayIndex: activeDisplayIndex)
-            // Wait briefly for the first frame so initial screen paints immediately
-            let deadline = Date().addingTimeInterval(1.2)
+            let deadline = Date().addingTimeInterval(1.4)
             while Date() < deadline {
                 frameLock.lock()
                 let hasFrame = latestJpeg != nil && latestSeq > sinceSeq
@@ -125,17 +130,43 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
                 if hasFrame || err != nil { break }
                 Thread.sleep(forTimeInterval: 0.04)
             }
+        } else if encodeChanged, let pb = cachedPb {
+            // Re-encode the latest captured frame immediately so switching quality/PNG sharpens even on a static desktop!
+            if let encoded = encodePixelBuffer(pb, quality: clampedQ, usePng: usePng) {
+                frameLock.lock()
+                latestJpeg = encoded.data
+                latestMime = encoded.mime
+                latestSeq &+= 1
+                frameLock.unlock()
+            }
         }
 
         frameLock.lock()
         defer { frameLock.unlock() }
         if let err = lastCaptureError, latestJpeg == nil {
-            return (nil, latestSeq, latestScreenW, latestScreenH, err)
+            return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, err)
         }
         if let data = latestJpeg, latestSeq > sinceSeq {
-            return (data, latestSeq, latestScreenW, latestScreenH, nil)
+            return (data, latestMime, latestSeq, latestScreenW, latestScreenH, nil)
         }
-        return (nil, latestSeq, latestScreenW, latestScreenH, nil)
+        return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, nil)
+    }
+
+    private func encodePixelBuffer(_ pixelBuffer: CVPixelBuffer, quality: Double, usePng: Bool) -> (data: Data, mime: String)? {
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        if usePng {
+            if let png = ciContext.pngRepresentation(of: ciImage, format: .RGBA8, colorSpace: colorSpace, options: [:]) {
+                return (png, "image/png")
+            }
+        }
+        let opts: [CIImageRepresentationOption: Any] = [
+            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
+        ]
+        if let jpg = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: opts) {
+            return (jpg, "image/jpeg")
+        }
+        return nil
     }
 
     func switchDisplay(index: Int) {
@@ -196,13 +227,22 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             }
 
             let aspect = Double(display.height) / max(1.0, Double(display.width))
-            let outW = targetWidth
+            // Respect actual physical Retina pixel width so text stays razor sharp without wasteful upscaling
+            let physicalW: Int = {
+                if let mode = CGDisplayCopyDisplayMode(display.displayID) {
+                    return max(display.width, mode.pixelWidth)
+                }
+                return display.width * 2
+            }()
+            let outW = min(targetWidth, max(1280, physicalW)) & ~1
             let outH = max(360, Int((Double(outW) * aspect).rounded()) & ~1)
 
             let filter = SCContentFilter(display: display, excludingWindows: [])
             let cfg = SCStreamConfiguration()
             cfg.width = outW
             cfg.height = outH
+            cfg.scalesToFit = true
+            cfg.colorSpaceName = CGColorSpace.sRGB
             cfg.minimumFrameInterval = CMTime(value: 1, timescale: 12)
             cfg.queueDepth = 3
             cfg.showsCursor = true
@@ -274,22 +314,20 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
               CMSampleBufferIsValid(sampleBuffer),
               let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
 
         frameLock.lock()
         let quality = currentQuality
+        let usePng = currentUsePng
         frameLock.unlock()
 
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let opts: [CIImageRepresentationOption: Any] = [
-            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
-        ]
-        guard let jpeg = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: opts) else { return }
+        guard let encoded = encodePixelBuffer(pixelBuffer, quality: quality, usePng: usePng) else { return }
 
         frameLock.lock()
-        latestJpeg = jpeg
+        latestPixelBuffer = pixelBuffer
+        latestJpeg = encoded.data
+        latestMime = encoded.mime
         latestSeq &+= 1
         latestScreenW = width
         latestScreenH = height
