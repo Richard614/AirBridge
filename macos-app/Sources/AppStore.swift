@@ -25,6 +25,12 @@ final class AppStore: ObservableObject {
     private var guestSessionsByToken: [String: MacNearbyPeer] = [:]
     private var androidTokensByIp: [String: String] = [:]
     private var sseCallbacks: [UUID: (String, String) -> Void] = [:]
+    private var remoteSessionTokens: Set<String> = []
+    private var pinAttemptsByIp: [String: (count: Int, lockUntil: Date?)] = [:]
+
+    var remoteLanUrl: String {
+        "\(bestUrl)/remote"
+    }
 
     var bestUrl: String {
         if let ip = primaryIp {
@@ -60,6 +66,73 @@ final class AppStore: ObservableObject {
         self.bonjourHost = rawHost.hasSuffix(".local") ? rawHost : "\(rawHost).local"
 
         loadFromDisk()
+        if settings.keepMacAwake {
+            RemoteControlEngine.shared.setKeepAwake(true)
+        }
+    }
+
+    // MARK: - Remote Control PIN & Session Security
+
+    func verifyRemotePin(_ inputPin: String, clientIp: String) -> (token: String?, error: String?) {
+        queue.sync {
+            let now = Date()
+            if let rec = pinAttemptsByIp[clientIp], let until = rec.lockUntil, until > now {
+                let secs = Int(until.timeIntervalSince(now).rounded(.up))
+                return (nil, "错误次数过多，请 \(secs) 秒后再试")
+            }
+            let expected = settings.remotePin.trimmingCharacters(in: .whitespacesAndNewlines)
+            let actual = inputPin.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !expected.isEmpty, actual == expected else {
+                var rec = pinAttemptsByIp[clientIp] ?? (0, nil)
+                rec.count += 1
+                if rec.count >= 5 {
+                    rec.lockUntil = now.addingTimeInterval(60)
+                    rec.count = 0
+                    pinAttemptsByIp[clientIp] = rec
+                    return (nil, "PIN 码错误 5 次，已安全锁定 60 秒")
+                }
+                pinAttemptsByIp[clientIp] = rec
+                return (nil, "PIN 码不正确（还可尝试 \(5 - rec.count) 次）")
+            }
+            pinAttemptsByIp.removeValue(forKey: clientIp)
+            let tok = Self.randomToken()
+            remoteSessionTokens.insert(tok)
+            return (tok, nil)
+        }
+    }
+
+    func isValidRemoteToken(_ token: String?) -> Bool {
+        guard let t = token, !t.isEmpty else { return false }
+        return queue.sync { remoteSessionTokens.contains(t) }
+    }
+
+    func revokeRemoteToken(_ token: String?) {
+        guard let t = token, !t.isEmpty else { return }
+        queue.sync { _ = remoteSessionTokens.remove(t) }
+    }
+
+    func revokeAllRemoteSessions() {
+        queue.sync { remoteSessionTokens.removeAll() }
+    }
+
+    func regenerateRemotePin() {
+        let fresh = MacAppSettings.generatePin()
+        revokeAllRemoteSessions()
+        DispatchQueue.main.async {
+            self.settings.remotePin = fresh
+            self.saveToDiskLocked()
+        }
+    }
+
+    func updateRemotePin(_ newPin: String) -> Bool {
+        let clean = newPin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.count >= 4 && clean.count <= 16 else { return false }
+        revokeAllRemoteSessions()
+        DispatchQueue.main.async {
+            self.settings.remotePin = clean
+            self.saveToDiskLocked()
+        }
+        return true
     }
 
     // MARK: - Android Push Token Cache

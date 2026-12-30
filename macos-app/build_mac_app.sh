@@ -21,11 +21,18 @@ swiftc \
   -framework SwiftUI \
   -framework AppKit \
   -framework CoreImage \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework ScreenCaptureKit \
+  -framework IOKit \
   -framework UniformTypeIdentifiers \
   -o "$MACOS_DIR/AirBridgeMac" \
   "$SCRIPT_DIR/Sources/Models.swift" \
   "$SCRIPT_DIR/Sources/AppStore.swift" \
+  "$SCRIPT_DIR/Sources/RemoteControlEngine.swift" \
+  "$SCRIPT_DIR/Sources/RemoteTunnelManager.swift" \
   "$SCRIPT_DIR/Sources/WebClientHtml.swift" \
+  "$SCRIPT_DIR/Sources/RemoteClientHtml.swift" \
   "$SCRIPT_DIR/Sources/NetworkEngine.swift" \
   "$SCRIPT_DIR/Sources/ContentView.swift" \
   "$SCRIPT_DIR/Sources/AirBridgeMacApp.swift"
@@ -52,13 +59,15 @@ cat > "$CONTENTS/Info.plist" <<'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.1.0</string>
+  <string>1.2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>灵犀隔空需要访问本地网络以发现并直连你的安卓手机和 iPhone。</string>
+  <key>NSScreenCaptureUsageDescription</key>
+  <string>灵犀隔空需要屏幕录制权限，以便你在手机远程控制时实时查看 Mac 屏幕画面。</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_airbridge._tcp</string>

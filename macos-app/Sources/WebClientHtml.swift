@@ -90,7 +90,10 @@ enum WebClientHtml {
           <div class="muted" id="sub">正在连接 Mac...</div>
         </div>
       </div>
-      <div class="pill"><span class="dot" id="dot"></span><span id="conn">连接中</span></div>
+      <div style="display:flex;align-items:center;gap:8px;">
+        <a class="btn primary sm" href="/remote">🖥️ 远程控制</a>
+        <div class="pill"><span class="dot" id="dot"></span><span id="conn">连接中</span></div>
+      </div>
     </div>
 
     <div id="androidAppBar" class="card hidden" style="padding:12px 16px;">
@@ -168,6 +171,10 @@ enum WebClientHtml {
           headers: { 'Content-Type': 'application/json', ...(token ? {'X-Contact-Token': token} : {}) },
           body: JSON.stringify({ deviceName: defaultName, deviceModel: model })
         });
+        if (res.status === 401) {
+          const err = await res.json().catch(() => ({}));
+          if (err && err.needPin) { location.replace('/remote?next=/'); return; }
+        }
         const d = await res.json();
         if (!d.ok) return;
         token = d.token;

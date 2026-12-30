@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        RemoteTunnelManager.shared.stop()
+        RemoteControlEngine.shared.setKeepAwake(false)
         NetworkEngine.shared.stop()
     }
 

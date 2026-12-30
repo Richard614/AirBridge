@@ -31,6 +31,9 @@ final class NetworkEngine: NSObject {
 
     func stop() {
         running = false
+        RemoteControlEngine.shared.stopCaptureStream()
+        RemoteControlEngine.shared.setKeepAwake(false)
+        RemoteTunnelManager.shared.stop()
         ipTimer?.cancel()
         ipTimer = nil
 
@@ -312,6 +315,30 @@ final class NetworkEngine: NSObject {
             }
             return nil
         }
+
+        func extractRemoteToken() -> String? {
+            if let t = headers["x-remote-token"], !t.isEmpty { return t }
+            if let t = query["rtoken"], !t.isEmpty { return t }
+            if let cookie = headers["cookie"] {
+                for part in cookie.split(separator: ";") {
+                    let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+                    if kv.count == 2 && kv[0] == "ab_rtoken" {
+                        return String(kv[1]).removingPercentEncoding ?? String(kv[1])
+                    }
+                }
+            }
+            return nil
+        }
+
+        var isExternalTunnel: Bool {
+            if headers["cf-connecting-ip"] != nil || headers["cf-ray"] != nil { return true }
+            if let host = headers["host"]?.lowercased(), host.contains("trycloudflare.com") { return true }
+            return false
+        }
+
+        func clientKey(fallbackIp: String) -> String {
+            headers["cf-connecting-ip"] ?? headers["x-forwarded-for"]?.split(separator: ",").first.map(String.init) ?? fallbackIp
+        }
     }
 
     private func handleHttpClient(_ fd: Int32, remoteIp: String) {
@@ -329,6 +356,33 @@ final class NetworkEngine: NSObject {
         switch (req.method, req.path) {
         case ("GET", "/"), ("GET", "/index.html"), ("GET", "/pair"):
             sendResponse(fd, status: 200, reason: "OK", contentType: "text/html; charset=utf-8", body: Data(WebClientHtml.html.utf8))
+
+        case ("GET", "/remote"), ("GET", "/remote/"):
+            sendResponse(fd, status: 200, reason: "OK", contentType: "text/html; charset=utf-8", body: Data(RemoteClientHtml.html.utf8))
+
+        case ("GET", "/api/remote/ping"):
+            let authed = store.isValidRemoteToken(req.extractRemoteToken())
+            let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"remoteEnabled\":\(store.settings.remoteControlEnabled ? "true" : "false"),\"isExternal\":\(req.isExternalTunnel ? "true" : "false"),\"authed\":\(authed ? "true" : "false")}"
+            sendJson(fd, 200, json)
+
+        case ("POST", "/api/remote/auth"):
+            handleRemoteAuth(fd, req: req, remoteIp: remoteIp)
+
+        case ("POST", "/api/remote/logout"):
+            store.revokeRemoteToken(req.extractRemoteToken())
+            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Set-Cookie": "ab_rtoken=; Path=/; Max-Age=0; SameSite=Lax"])
+
+        case ("GET", "/api/remote/info"):
+            guard requireRemoteAuth(fd, req: req) else { return }
+            sendJson(fd, 200, RemoteControlEngine.shared.getSystemInfoJson())
+
+        case ("GET", "/api/remote/frame"):
+            guard requireRemoteAuth(fd, req: req) else { return }
+            handleRemoteFrame(fd, req: req)
+
+        case ("POST", "/api/remote/input"):
+            guard requireRemoteAuth(fd, req: req) else { return }
+            handleRemoteInput(fd, req: req)
 
         case ("GET", "/manifest.webmanifest"):
             let manifest = """
@@ -350,23 +404,29 @@ final class NetworkEngine: NSObject {
         case ("POST", "/receive/text"):
             handleDirectAndroidText(fd, req: req, remoteIp: remoteIp)
 
-        // Zero-QR Web Hub endpoints (for iPhone & Android browsers!)
+        // Zero-QR Web Hub endpoints (for iPhone & Android browsers! Protected by PIN when accessed over 5G external tunnel)
         case ("POST", "/api/guest/hello"):
+            guard requireExternalPinIfNeeded(fd, req: req) else { return }
             handleGuestHello(fd, req: req, remoteIp: remoteIp)
 
         case ("GET", "/api/status"):
+            guard requireExternalPinIfNeeded(fd, req: req) else { return }
             handleWebStatus(fd, req: req)
 
         case ("GET", "/api/events"):
+            guard requireExternalPinIfNeeded(fd, req: req) else { return }
             handleSse(fd, req: req)
 
         case ("POST", "/api/upload"), ("POST", "/api/quick-upload"):
+            guard requireExternalPinIfNeeded(fd, req: req) else { return }
             handleWebUpload(fd, req: req, remoteIp: remoteIp)
 
         case ("POST", "/api/text"):
+            guard requireExternalPinIfNeeded(fd, req: req) else { return }
             handleWebText(fd, req: req, remoteIp: remoteIp)
 
         case ("GET", let p) where p.hasPrefix("/api/download/"):
+            guard requireExternalPinIfNeeded(fd, req: req) else { return }
             let itemId = String(p.dropFirst("/api/download/".count))
             handleWebDownload(fd, req: req, itemId: itemId)
 
@@ -390,6 +450,83 @@ final class NetworkEngine: NSObject {
         default:
             sendJson(fd, 404, "{\"ok\":false,\"error\":\"Not Found\"}")
         }
+    }
+
+    // MARK: - Remote Control & 5G External Tunnel Security Handlers
+
+    private func requireExternalPinIfNeeded(_ fd: Int32, req: ParsedRequest) -> Bool {
+        if !req.isExternalTunnel { return true }
+        if store.isValidRemoteToken(req.extractRemoteToken()) { return true }
+        sendJson(fd, 401, "{\"ok\":false,\"needPin\":true,\"error\":\"5G 外网访问需要先输入 6 位远控密码\"}")
+        return false
+    }
+
+    private func requireRemoteAuth(_ fd: Int32, req: ParsedRequest) -> Bool {
+        guard store.settings.remoteControlEnabled else {
+            sendJson(fd, 403, "{\"ok\":false,\"error\":\"Mac 端已暂停远程控制功能\"}")
+            return false
+        }
+        guard store.isValidRemoteToken(req.extractRemoteToken()) else {
+            sendJson(fd, 401, "{\"ok\":false,\"needPin\":true,\"error\":\"请先输入 6 位远控密码验证身份\"}")
+            return false
+        }
+        return true
+    }
+
+    private func handleRemoteAuth(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
+        let data = readRequestBodyData(fd, req: req, maxBytes: 16 * 1024)
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let pin = (obj["pin"] as? String) ?? ""
+        let clientKey = req.clientKey(fallbackIp: remoteIp)
+        let res = store.verifyRemotePin(pin, clientIp: clientKey)
+        if let tok = res.token {
+            let enc = tok.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? tok
+            let cookie = "ab_rtoken=\(enc); Path=/; Max-Age=2592000; SameSite=Lax"
+            let body = "{\"ok\":true,\"token\":\"\(AppStore.escapeJson(tok))\",\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\"}"
+            notifyUser(title: "灵犀远控 · 新设备已连入", body: "远程控制会话已通过 PIN 码验证（来源：\(clientKey)）")
+            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(body.utf8), extraHeaders: ["Set-Cookie": cookie])
+        } else {
+            let err = AppStore.escapeJson(res.error ?? "验证失败")
+            sendJson(fd, 401, "{\"ok\":false,\"error\":\"\(err)\"}")
+        }
+    }
+
+    private func handleRemoteFrame(_ fd: Int32, req: ParsedRequest) {
+        let w = Int(req.query["w"] ?? "1280") ?? 1280
+        let qInt = Int(req.query["q"] ?? "60") ?? 60
+        let since = UInt64(req.query["since"] ?? "0") ?? 0
+        let quality = Double(max(30, min(88, qInt))) / 100.0
+
+        let frame = RemoteControlEngine.shared.fetchLatestFrame(targetWidth: w, quality: quality, sinceSeq: since)
+        if let err = frame.error {
+            sendJson(fd, 503, "{\"ok\":false,\"error\":\"\(AppStore.escapeJson(err))\"}")
+            return
+        }
+        guard let data = frame.data else {
+            sendResponse(fd, status: 204, reason: "No Content", contentType: "text/plain", body: Data(), extraHeaders: [
+                "X-Frame-Seq": "\(frame.seq)",
+                "X-Screen-W": "\(frame.w)",
+                "X-Screen-H": "\(frame.h)"
+            ])
+            return
+        }
+        sendResponse(fd, status: 200, reason: "OK", contentType: "image/jpeg", body: data, extraHeaders: [
+            "Cache-Control": "no-store, no-cache",
+            "X-Frame-Seq": "\(frame.seq)",
+            "X-Screen-W": "\(frame.w)",
+            "X-Screen-H": "\(frame.h)",
+            "Access-Control-Expose-Headers": "X-Frame-Seq, X-Screen-W, X-Screen-H"
+        ])
+    }
+
+    private func handleRemoteInput(_ fd: Int32, req: ParsedRequest) {
+        let data = readRequestBodyData(fd, req: req, maxBytes: 64 * 1024)
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            sendJson(fd, 400, "{\"ok\":false,\"error\":\"请求格式无效\"}")
+            return
+        }
+        let result = RemoteControlEngine.shared.handleInputCommand(obj)
+        sendJson(fd, result.ok ? 200 : 400, "{\"ok\":\(result.ok ? "true" : "false"),\"message\":\"\(AppStore.escapeJson(result.message))\"}")
     }
 
     // MARK: - Direct Android -> Mac Handlers
@@ -1007,7 +1144,7 @@ final class NetworkEngine: NSObject {
         }
         head += "Access-Control-Allow-Origin: *\r\n"
         head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-File-Name, X-Mime-Type, Authorization\r\n"
+        head += "Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-Remote-Token, X-File-Name, X-Mime-Type, Authorization\r\n"
         for (k, v) in extraHeaders {
             head += "\(k): \(v)\r\n"
         }

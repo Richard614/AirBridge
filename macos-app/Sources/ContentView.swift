@@ -5,12 +5,14 @@ import UniformTypeIdentifiers
 
 enum MacTab: String, CaseIterable, Identifiable {
     case transfer = "隔空传输"
+    case remote = "远程控制"
     case history = "传输记录"
     case settings = "联络人与设置"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .transfer: return "antenna.radiowaves.left.and.right"
+        case .remote: return "display.and.arrow.down"
         case .history: return "clock.arrow.circlepath"
         case .settings: return "person.2.badge.gearshape"
         }
@@ -19,12 +21,18 @@ enum MacTab: String, CaseIterable, Identifiable {
 
 struct ContentView: View {
     @ObservedObject var store = AppStore.shared
+    @ObservedObject var remoteEngine = RemoteControlEngine.shared
+    @ObservedObject var tunnel = RemoteTunnelManager.shared
     @State private var selectedTab: MacTab = .transfer
     @State private var isDropTargeted = false
     @State private var toastMessage: String? = nil
     @State private var showTextSheet = false
     @State private var draftText = ""
     @State private var promptCustomName = ""
+    @State private var showPinSheet = false
+    @State private var draftPin = ""
+    @State private var showAdvancedTunnel = false
+    @State private var draftTunnelToken = ""
 
     var body: some View {
         NavigationSplitView {
@@ -36,6 +44,8 @@ struct ContentView: View {
                     switch selectedTab {
                     case .transfer:
                         transferView
+                    case .remote:
+                        remoteControlView
                     case .history:
                         historyView
                     case .settings:
@@ -79,6 +89,33 @@ struct ContentView: View {
             }
             .padding(20)
             .frame(width: 420)
+        }
+        .sheet(isPresented: $showPinSheet) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("自定义远程控制安全密码（PIN）")
+                    .font(.headline)
+                Text("建议设置 6 位数字或字母组合。修改后所有已登录的手机会话会自动失效，需用新密码重新验证。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextField("请输入 4~16 位新密码", text: $draftPin)
+                    .textFieldStyle(.roundedBorder)
+                HStack {
+                    Spacer()
+                    Button("取消") { showPinSheet = false }
+                    Button("保存并生效") {
+                        if store.updateRemotePin(draftPin) {
+                            showPinSheet = false
+                            showToast("已更新远控安全密码")
+                        } else {
+                            showToast("密码长度需在 4~16 位之间")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draftPin.trimmingCharacters(in: .whitespacesAndNewlines).count < 4)
+                }
+            }
+            .padding(20)
+            .frame(width: 380)
         }
         .sheet(item: $store.postTransferPrompt) { prompt in
             VStack(alignment: .leading, spacing: 14) {
@@ -152,7 +189,7 @@ struct ContentView: View {
                     .tag(tab)
             }
             .listStyle(.sidebar)
-            .frame(maxHeight: 160)
+            .frame(maxHeight: 196)
 
             Divider()
 
@@ -460,6 +497,312 @@ struct ContentView: View {
                 }
             }
             .padding(22)
+        }
+    }
+
+    // MARK: - Remote Control Tab (Screen + Input + 5G Tunnel + PIN Security)
+
+    private var remoteControlView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("手机远程控制 Mac mini（含 5G 外网穿透）")
+                            .font(.title2)
+                            .fontWeight(.bold)
+                        Text("iPhone / 安卓手机均可零安装直控本 Mac：实时看屏、触控板、中文打字、音量/锁屏，并可一键开启免费 HTTPS 5G 外网通道。")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    Toggle("启用远控", isOn: Binding(
+                        get: { store.settings.remoteControlEnabled },
+                        set: { v in
+                            var s = store.settings
+                            s.remoteControlEnabled = v
+                            store.saveSettings(s)
+                            if !v { RemoteControlEngine.shared.stopCaptureStream() }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                }
+
+                // 1. 5G External Tunnel Card
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Label("5G 外网穿透通道（出门远程控 Mac）", systemImage: "globe.asia.australia.fill")
+                            .font(.headline)
+                        Spacer()
+                        Text(tunnel.publicRemoteUrl != nil ? "5G 在线" : (tunnel.isStarting ? "连接中..." : "未开启"))
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(Capsule().fill((tunnel.publicRemoteUrl != nil ? Color.green : Color.secondary).opacity(0.18)))
+                            .foregroundColor(tunnel.publicRemoteUrl != nil ? .green : .secondary)
+                    }
+
+                    Text(tunnel.statusText)
+                        .font(.callout)
+                        .foregroundColor(tunnel.publicRemoteUrl != nil ? .green : .secondary)
+
+                    HStack(spacing: 10) {
+                        if tunnel.cloudflaredPath == nil {
+                            Button {
+                                tunnel.installCloudflared { ok, msg in
+                                    showToast(msg)
+                                    if ok {
+                                        tunnel.start(localPort: store.settings.port, customToken: store.settings.customTunnelToken)
+                                    }
+                                }
+                            } label: {
+                                Label(tunnel.isInstallingBinary ? "正在安装穿透组件..." : "一键安装 5G 穿透组件 (cloudflared)", systemImage: "arrow.down.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(tunnel.isInstallingBinary)
+                        } else if tunnel.isRunning {
+                            Button(role: .destructive) {
+                                tunnel.stop()
+                                showToast("已关闭 5G 外网通道")
+                            } label: {
+                                Label("关闭 5G 外网通道", systemImage: "stop.circle.fill")
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button {
+                                tunnel.start(localPort: store.settings.port, customToken: store.settings.customTunnelToken)
+                            } label: {
+                                Label("开启 5G 外网通道（免费 HTTPS）", systemImage: "bolt.horizontal.circle.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+
+                        Toggle("保持 Mac 不休眠（防出门断连）", isOn: Binding(
+                            get: { remoteEngine.keepAwakeActive },
+                            set: { v in
+                                remoteEngine.setKeepAwake(v)
+                                var s = store.settings
+                                s.keepMacAwake = v
+                                store.saveSettings(s)
+                                showToast(v ? "已开启防休眠，Mac 将持续在线" : "已恢复系统默认休眠")
+                            }
+                        ))
+                        .toggleStyle(.checkbox)
+                    }
+
+                    if let pubRemote = tunnel.publicRemoteUrl {
+                        Divider()
+                        HStack(alignment: .center, spacing: 16) {
+                            if let qr = generateQrImage(from: pubRemote) {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 132, height: 132)
+                                    .padding(6)
+                                    .background(Color.white)
+                                    .cornerRadius(10)
+                            }
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("手机用 5G 扫这个码（或收藏链接到 Safari 桌面）")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                Text(pubRemote)
+                                    .font(.system(size: 12.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(8)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                                HStack(spacing: 8) {
+                                    Button {
+                                        copyText(pubRemote)
+                                        showToast("已复制 5G 外网远控链接")
+                                    } label: {
+                                        Label("复制 5G 远控链接", systemImage: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    if let base = tunnel.publicUrl {
+                                        Button {
+                                            copyText(base)
+                                            showToast("已复制 5G 文件互传链接")
+                                        } label: {
+                                            Label("复制 5G 传文件链接", systemImage: "folder.badge.person.crop")
+                                        }
+                                        .controlSize(.small)
+                                    }
+                                }
+                                Text("安全保障：外网访问强制验证下方 6 位 PIN 码（5 次输错自动锁 60 秒）。临时免费链接每次重启会刷新；如需永久固定域名，可在下方填入 Cloudflare 隧道 Token。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+
+                    DisclosureGroup("高级选项：配置固定域名隧道 Token（可选）", isExpanded: $showAdvancedTunnel) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("免费临时隧道无需任何账号，重启会换网址；如果你在 Cloudflare Zero Trust 创建了自己的固定域名隧道，粘贴 Token 即可永久固定同一个网址。")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            HStack {
+                                SecureField("留空则默认使用免费免账号临时隧道", text: $draftTunnelToken)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onAppear { draftTunnelToken = store.settings.customTunnelToken }
+                                Button("保存") {
+                                    var s = store.settings
+                                    s.customTunnelToken = draftTunnelToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    store.saveSettings(s)
+                                    showToast(s.customTunnelToken.isEmpty ? "已切回免费免账号临时隧道" : "已保存固定隧道 Token")
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 16).fill(Color(nsColor: .controlBackgroundColor)))
+
+                // 2. 6-Digit Security PIN Card + LAN Remote URL
+                HStack(alignment: .top, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("6 位远控安全密码（PIN）", systemImage: "lock.shield.fill")
+                            .font(.headline)
+                        Text(store.settings.remotePin)
+                            .font(.system(size: 32, weight: .bold, design: .monospaced))
+                            .tracking(4)
+                            .textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            Button {
+                                copyText(store.settings.remotePin)
+                                showToast("已复制 6 位安全密码")
+                            } label: {
+                                Label("复制", systemImage: "doc.on.doc")
+                            }
+                            .controlSize(.small)
+
+                            Button {
+                                store.regenerateRemotePin()
+                                showToast("已生成新密码并断开所有旧会话")
+                            } label: {
+                                Label("随机换新", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .controlSize(.small)
+
+                            Button {
+                                draftPin = store.settings.remotePin
+                                showPinSheet = true
+                            } label: {
+                                Label("自定义", systemImage: "pencil")
+                            }
+                            .controlSize(.small)
+                        }
+                        Text("手机无论在局域网还是 5G 外网，进入远控页面都必须输入此密码。")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color(nsColor: .controlBackgroundColor)))
+
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("局域网极速远控", systemImage: "wifi")
+                            .font(.headline)
+                        HStack(spacing: 12) {
+                            if let qr = generateQrImage(from: store.remoteLanUrl) {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 92, height: 92)
+                                    .padding(4)
+                                    .background(Color.white)
+                                    .cornerRadius(8)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("在家同 Wi-Fi 下扫码直控（毫秒级延迟）")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text(store.remoteLanUrl)
+                                    .font(.system(size: 11.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .lineLimit(2)
+                                Button {
+                                    copyText(store.remoteLanUrl)
+                                    showToast("已复制局域网远控地址")
+                                } label: {
+                                    Label("复制局域网地址", systemImage: "doc.on.doc")
+                                }
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color(nsColor: .controlBackgroundColor)))
+                }
+
+                // 3. macOS System Permissions Check Card
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("macOS 远控权限体检（首次使用需勾选一次）", systemImage: "checkmark.shield.fill")
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            remoteEngine.refreshPermissions()
+                            showToast("已刷新权限状态")
+                        } label: {
+                            Label("刷新检测", systemImage: "arrow.clockwise")
+                        }
+                        .controlSize(.small)
+                    }
+
+                    HStack {
+                        Image(systemName: remoteEngine.hasScreenRecording ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(remoteEngine.hasScreenRecording ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("屏幕录制权限（用于手机实时看到 Mac 画面）")
+                                .fontWeight(.medium)
+                            Text(remoteEngine.hasScreenRecording ? "已授权 ✓（仅手机观看时自动采屏，闲置 0% 占用）" : "未授权：请在系统设置中勾选「灵犀隔空」，勾选后需重启一次 App")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button(remoteEngine.hasScreenRecording ? "打开设置" : "去授权") {
+                            remoteEngine.requestScreenRecordingPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Divider()
+
+                    HStack {
+                        Image(systemName: remoteEngine.hasAccessibility ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundColor(remoteEngine.hasAccessibility ? .green : .orange)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("辅助功能权限（用于手机控制 Mac 鼠标、触控板与键盘）")
+                                .fontWeight(.medium)
+                            Text(remoteEngine.hasAccessibility ? "已授权 ✓" : "未授权：请在系统设置 → 辅助功能中开启「灵犀隔空」")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        Button(remoteEngine.hasAccessibility ? "打开设置" : "去授权") {
+                            remoteEngine.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(16)
+                .background(RoundedRectangle(cornerRadius: 16).fill(Color(nsColor: .controlBackgroundColor)))
+            }
+            .padding(22)
+        }
+        .onAppear {
+            remoteEngine.refreshPermissions()
+            tunnel.refreshBinaryDetection()
         }
     }
 

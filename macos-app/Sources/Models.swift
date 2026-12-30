@@ -139,6 +139,59 @@ struct MacAppSettings: Codable, Equatable {
     var autoCopyText: Bool
     var autoOpenUrls: Bool
     var showNotifications: Bool
+    var remoteControlEnabled: Bool
+    var remotePin: String
+    var keepMacAwake: Bool
+    var customTunnelToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case deviceName, port, autoCopyText, autoOpenUrls, showNotifications
+        case remoteControlEnabled, remotePin, keepMacAwake, customTunnelToken
+    }
+
+    init(
+        deviceName: String,
+        port: Int,
+        autoCopyText: Bool,
+        autoOpenUrls: Bool,
+        showNotifications: Bool,
+        remoteControlEnabled: Bool = true,
+        remotePin: String = MacAppSettings.generatePin(),
+        keepMacAwake: Bool = false,
+        customTunnelToken: String = ""
+    ) {
+        self.deviceName = deviceName
+        self.port = port
+        self.autoCopyText = autoCopyText
+        self.autoOpenUrls = autoOpenUrls
+        self.showNotifications = showNotifications
+        self.remoteControlEnabled = remoteControlEnabled
+        self.remotePin = remotePin
+        self.keepMacAwake = keepMacAwake
+        self.customTunnelToken = customTunnelToken
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = MacAppSettings.defaultSettings()
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? def.deviceName
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? def.port
+        autoCopyText = try c.decodeIfPresent(Bool.self, forKey: .autoCopyText) ?? true
+        autoOpenUrls = try c.decodeIfPresent(Bool.self, forKey: .autoOpenUrls) ?? true
+        showNotifications = try c.decodeIfPresent(Bool.self, forKey: .showNotifications) ?? true
+        remoteControlEnabled = try c.decodeIfPresent(Bool.self, forKey: .remoteControlEnabled) ?? true
+        let savedPin = try c.decodeIfPresent(String.self, forKey: .remotePin) ?? ""
+        remotePin = savedPin.count >= 4 ? savedPin : MacAppSettings.generatePin()
+        keepMacAwake = try c.decodeIfPresent(Bool.self, forKey: .keepMacAwake) ?? false
+        customTunnelToken = try c.decodeIfPresent(String.self, forKey: .customTunnelToken) ?? ""
+    }
+
+    static func generatePin() -> String {
+        var bytes = [UInt8](repeating: 0, count: 4)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let num = (UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3])
+        return String(format: "%06d", num % 1_000_000)
+    }
 
     static func defaultSettings() -> MacAppSettings {
         let host = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
@@ -148,7 +201,11 @@ struct MacAppSettings: Codable, Equatable {
             port: 8766,
             autoCopyText: true,
             autoOpenUrls: true,
-            showNotifications: true
+            showNotifications: true,
+            remoteControlEnabled: true,
+            remotePin: generatePin(),
+            keepMacAwake: false,
+            customTunnelToken: ""
         )
     }
 }
