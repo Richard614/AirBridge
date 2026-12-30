@@ -227,7 +227,7 @@ enum RemoteClientHtml {
         <span id="netBadge" class="stat-pill">连接中</span>
       </div>
       <div class="top-actions">
-        <button id="qualBtn" class="xs primary">高清1080p</button>
+        <button id="qualBtn" class="xs primary">智能超清</button>
         <button id="fsBtn" class="xs">全屏</button>
         <button id="logoutBtn" class="xs danger">锁定</button>
       </div>
@@ -375,23 +375,21 @@ enum RemoteClientHtml {
     let displayCount = 1;
     let displayIndex = 0;
 
-    // Quality presets: crisp Retina-aware options (default: 高清 1080p even on 5G, plus 2.5K & lossless PNG!)
+    // Quality presets: Smart Motion/Still Dual-Stage default (fast during motion + razor-sharp on still!)
     const QUALITIES = [
-      { label: '省流720p', w: 1280, q: 72, fmt: 'jpg' },
-      { label: '高清1080p', w: 1920, q: 86, fmt: 'jpg' },
-      { label: '超清2.5K', w: 2560, q: 92, fmt: 'jpg' },
-      { label: '原画无损', w: 2560, q: 96, fmt: 'png' }
+      { label: '极速720p', w: 1280, q: 74, smart: 1, fmt: 'jpg' },
+      { label: '智能超清', w: 1920, q: 88, smart: 1, fmt: 'jpg' },
+      { label: '智能2.5K', w: 2560, q: 92, smart: 1, fmt: 'jpg' },
+      { label: '原画无损', w: 2560, q: 96, smart: 1, fmt: 'png' }
     ];
     let qIdx = Math.min(QUALITIES.length - 1, Math.max(0, parseInt(localStorage.getItem('ab_remote_q') || '1', 10)));
     $('qualBtn').textContent = QUALITIES[qIdx].label;
 
-    // Frame streaming state
+    // Persistent MJPEG push stream state
     let streaming = false;
-    let lastSeq = 0;
-    let prevBlobUrl = null;
-    let fpsFrames = 0;
-    let fpsTs = performance.now();
-    let curFps = 0;
+    let streamReconnectTimer = null;
+    let rttMs = 0;
+    let rttTimer = null;
 
     // Screen zoom/pan state
     let zoom = 1;
@@ -433,8 +431,18 @@ enum RemoteClientHtml {
       }
     }
 
-    function showLock(errText) {
+    function stopStream() {
       streaming = false;
+      clearTimeout(streamReconnectTimer);
+      clearInterval(rttTimer);
+      const img = $('screenImg');
+      img.onload = null;
+      img.onerror = null;
+      img.removeAttribute('src');
+    }
+
+    function showLock(errText) {
+      stopStream();
       $('appShell').classList.add('hidden');
       $('lockView').classList.remove('hidden');
       $('lockErr').textContent = errText || '';
@@ -445,7 +453,8 @@ enum RemoteClientHtml {
       $('lockView').classList.add('hidden');
       $('appShell').classList.remove('hidden');
       refreshInfo();
-      startStreamLoop();
+      startMjpegStream();
+      startRttMonitor();
     }
 
     async function boot() {
@@ -528,73 +537,65 @@ enum RemoteClientHtml {
       } catch (_) {}
     }
 
-    async function startStreamLoop() {
-      if (streaming) return;
+    function startMjpegStream() {
+      clearTimeout(streamReconnectTimer);
+      if (mode === 'panel' || document.hidden) {
+        stopStream();
+        return;
+      }
       streaming = true;
-      lastSeq = 0;
+      const q = QUALITIES[qIdx];
+      const img = $('screenImg');
+      const url = `/api/remote/stream?w=${q.w}&q=${q.q}&smart=${q.smart}&fmt=${q.fmt}&rtoken=${encodeURIComponent(rToken)}&ts=${Date.now()}`;
+      img.onload = () => {
+        $('screenMsg').classList.add('hidden');
+        updateBadge(true);
+      };
+      img.onerror = async () => {
+        if (!streaming) return;
+        updateBadge(false);
+        // Check why stream broke (auth vs permission vs network)
+        try {
+          const r = await fetch(`/api/remote/info`, { headers: authHeaders() });
+          if (r.status === 401) { showLock('验证已失效，请重新输入密码'); return; }
+          const info = await r.json().catch(() => ({}));
+          if (info.captureError) {
+            $('screenMsg').classList.remove('hidden');
+            $('screenMsg').firstElementChild.textContent = info.captureError;
+          }
+        } catch (_) {}
+        streamReconnectTimer = setTimeout(() => { if (streaming) startMjpegStream(); }, 1800);
+      };
+      img.src = url;
+    }
 
-      while (streaming) {
-        if (mode === 'panel' || document.hidden) {
-          await new Promise(r => setTimeout(r, 350));
-          continue;
-        }
-        const q = QUALITIES[qIdx];
+    function startRttMonitor() {
+      clearInterval(rttTimer);
+      const probe = async () => {
+        if (!streaming || document.hidden) return;
         const t0 = performance.now();
         try {
-          const url = `/api/remote/frame?w=${q.w}&q=${q.q}&fmt=${q.fmt}&since=${lastSeq}&rtoken=${encodeURIComponent(rToken)}`;
-          const res = await fetch(url, { cache: 'no-store' });
-          if (res.status === 401) { showLock('验证已失效，请重新输入密码'); return; }
-          if (res.status === 204) {
+          const r = await fetch('/api/remote/ping', { cache: 'no-store' });
+          if (r.ok) {
+            rttMs = Math.round(performance.now() - t0);
             updateBadge(true);
-            await new Promise(r => setTimeout(r, isExternal ? 130 : 75));
-            continue;
-          }
-          if (res.status === 503) {
-            const errObj = await res.json().catch(() => ({}));
-            $('screenMsg').classList.remove('hidden');
-            $('screenMsg').firstElementChild.textContent = errObj.error || '请在 Mac 授权屏幕录制权限或点击唤醒屏幕';
-            updateBadge(false);
-            await new Promise(r => setTimeout(r, 4000));
-            continue;
-          }
-          if (res.ok) {
-            const seqHdr = parseInt(res.headers.get('X-Frame-Seq') || '0', 10);
-            if (seqHdr > 0) lastSeq = seqHdr;
-            const blob = await res.blob();
-            const objUrl = URL.createObjectURL(blob);
-            const img = $('screenImg');
-            await new Promise(resolve => {
-              img.onload = () => {
-                if (prevBlobUrl) URL.revokeObjectURL(prevBlobUrl);
-                prevBlobUrl = objUrl;
-                resolve();
-              };
-              img.onerror = () => { URL.revokeObjectURL(objUrl); resolve(); };
-              img.src = objUrl;
-            });
-            $('screenMsg').classList.add('hidden');
-            fpsFrames++;
-            const now = performance.now();
-            if (now - fpsTs >= 1000) {
-              curFps = Math.round(fpsFrames * 1000 / (now - fpsTs));
-              fpsFrames = 0;
-              fpsTs = now;
-            }
-            updateBadge(true);
-            const elapsed = performance.now() - t0;
-            const targetGap = isExternal ? 85 : (isTailscale ? 35 : 22);
-            const waitMs = Math.max(12, targetGap - elapsed);
-            await new Promise(r => setTimeout(r, waitMs));
-          } else {
-            updateBadge(false);
-            await new Promise(r => setTimeout(r, 800));
           }
         } catch (_) {
           updateBadge(false);
-          await new Promise(r => setTimeout(r, 900));
         }
-      }
+      };
+      probe();
+      rttTimer = setInterval(probe, 4000);
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        clearTimeout(streamReconnectTimer);
+        if (streaming) { $('screenImg').removeAttribute('src'); }
+      } else if (!$('appShell').classList.contains('hidden') && mode !== 'panel') {
+        startMjpegStream();
+      }
+    });
 
     function updateBadge(ok) {
       $('dot').className = ok ? 'dot ok' : 'dot';
@@ -602,10 +603,11 @@ enum RemoteClientHtml {
       b.className = (isTailscale || isExternal) ? 'stat-pill ext' : 'stat-pill';
       if (!ok) { b.textContent = '重连中...'; return; }
       const prefix = isTailscale ? '5G专网' : (isExternal ? '外网隧道' : '局域网');
-      b.textContent = curFps > 0 ? `${prefix} · ${curFps}fps` : `${prefix} · 在线`;
+      b.textContent = rttMs > 0 ? `${prefix} · ${rttMs}ms` : `${prefix} · 在线`;
     }
 
     function setMode(m) {
+      const prev = mode;
       mode = m;
       $('tabScreen').classList.toggle('active-btn', m === 'screen');
       $('tabTrackpad').classList.toggle('active-btn', m === 'trackpad');
@@ -616,8 +618,13 @@ enum RemoteClientHtml {
       $('trackpadWrap').classList.toggle('hidden', m !== 'trackpad');
       $('panelView').classList.toggle('hidden', m !== 'panel');
       $('inputDock').classList.toggle('hidden', m === 'panel');
-      if (m === 'panel') refreshInfo();
-      else applyZoom();
+      if (m === 'panel') {
+        stopStream();
+        refreshInfo();
+      } else {
+        applyZoom();
+        if (prev === 'panel' || !streaming) startMjpegStream();
+      }
     }
 
     // ---- Zoom / Pan + Direct Touch on Screen ----
@@ -866,7 +873,7 @@ enum RemoteClientHtml {
       qIdx = (qIdx + 1) % QUALITIES.length;
       localStorage.setItem('ab_remote_q', String(qIdx));
       $('qualBtn').textContent = QUALITIES[qIdx].label;
-      lastSeq = 0;
+      startMjpegStream();
       toast(`画质已切为：${QUALITIES[qIdx].label}`);
     };
 
@@ -900,8 +907,8 @@ enum RemoteClientHtml {
     $('rightClickFab').onclick = () => sendCmd({ type: 'click', button: 'right', count: 1 }, true);
     async function triggerWakeAndRetry() {
       toast('正在唤醒 Mac 并重连画面...');
-      lastSeq = 0;
       await sendCmd({ type: 'wake' }, true);
+      setTimeout(() => startMjpegStream(), 250);
     }
     $('wakeFab').onclick = triggerWakeAndRetry;
     $('wakeOverlayBtn').onclick = triggerWakeAndRetry;
@@ -972,7 +979,6 @@ enum RemoteClientHtml {
     $('btnSwitchDisp').onclick = async () => {
       const next = (displayIndex + 1) % Math.max(1, displayCount);
       await sendCmd({ type: 'switch_display', index: next }, true);
-      lastSeq = 0;
       refreshInfo();
     };
 

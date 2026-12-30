@@ -22,16 +22,22 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     private let streamQueue = DispatchQueue(label: "com.airbridge.mac.stream.lifecycle", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let frameLock = NSLock()
+    private let frameCond = NSCondition()
 
     private var stream: SCStream?
     private var currentStreamWidth: Int = 1920
-    private var currentQuality: Double = 0.86
+    private var currentQuality: Double = 0.88
+    private var currentMotionQuality: Double = 0.50
+    private var currentSmartMode: Bool = true
     private var currentUsePng: Bool = false
     private var latestJpeg: Data? = nil
     private var latestMime: String = "image/jpeg"
     private var latestSeq: UInt64 = 0
+    private var latestIsSharp: Bool = true
     private var latestScreenW: Int = 1920
     private var latestScreenH: Int = 1080
+    private var lastFrameEmitAt: Date = .distantPast
+    private var sharpTimer: DispatchSourceTimer?
     private var lastViewerAccess: Date = .distantPast
     private var isStartingStream = false
     private var captureBlockedByError = false
@@ -143,41 +149,57 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
     // MARK: - Hardware Screen Capture (ScreenCaptureKit)
 
-    func fetchLatestFrame(targetWidth: Int, quality: Double, usePng: Bool, sinceSeq: UInt64) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
+    /// Blocking condition-wait for the next frame (used by persistent low-latency MJPEG push stream!).
+    func waitForNextFrame(targetWidth: Int, quality: Double, smartMode: Bool, usePng: Bool, afterSeq: UInt64, timeoutSec: Double = 2.0) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
         let clampedW = max(960, min(3200, targetWidth))
         let clampedQ = max(0.40, min(0.98, quality))
 
         frameLock.lock()
         lastViewerAccess = Date()
         let blocked = captureBlockedByError
-        let encodeChanged = (abs(currentQuality - clampedQ) > 0.01) || (currentUsePng != usePng)
-        let needRestart = !blocked && ((stream == nil && !isStartingStream) || currentStreamWidth != clampedW || encodeChanged)
+        let cfgChanged = (currentStreamWidth != clampedW) || (abs(currentQuality - clampedQ) > 0.02) || (currentSmartMode != smartMode) || (currentUsePng != usePng)
+        let needRestart = !blocked && ((stream == nil && !isStartingStream) || cfgChanged)
         currentQuality = clampedQ
+        currentMotionQuality = min(0.54, max(0.40, clampedQ * 0.56))
+        currentSmartMode = smartMode
         currentUsePng = usePng
         frameLock.unlock()
 
         if needRestart {
             startCaptureStream(targetWidth: clampedW, displayIndex: activeDisplayIndex)
-            let deadline = Date().addingTimeInterval(1.6)
-            while Date() < deadline {
-                frameLock.lock()
-                let hasFrame = latestJpeg != nil && latestSeq > sinceSeq
-                let err = lastCaptureError
-                frameLock.unlock()
-                if hasFrame || err != nil { break }
-                Thread.sleep(forTimeInterval: 0.04)
-            }
         }
 
-        frameLock.lock()
-        defer { frameLock.unlock() }
-        if let err = lastCaptureError, latestJpeg == nil {
-            return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, err)
+        let deadline = Date().addingTimeInterval(timeoutSec)
+        frameCond.lock()
+        while true {
+            frameLock.lock()
+            lastViewerAccess = Date()
+            let seq = latestSeq
+            let data = latestJpeg
+            let mime = latestMime
+            let w = latestScreenW
+            let h = latestScreenH
+            let err = lastCaptureError
+            frameLock.unlock()
+
+            if let err = err, data == nil {
+                frameCond.unlock()
+                return (nil, mime, seq, w, h, err)
+            }
+            if let data = data, seq > afterSeq {
+                frameCond.unlock()
+                return (data, mime, seq, w, h, nil)
+            }
+            if Date() >= deadline {
+                frameCond.unlock()
+                return (nil, mime, seq, w, h, nil)
+            }
+            frameCond.wait(until: min(deadline, Date().addingTimeInterval(0.35)))
         }
-        if let data = latestJpeg, latestSeq > sinceSeq {
-            return (data, latestMime, latestSeq, latestScreenW, latestScreenH, nil)
-        }
-        return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, nil)
+    }
+
+    func fetchLatestFrame(targetWidth: Int, quality: Double, usePng: Bool, sinceSeq: UInt64) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
+        return waitForNextFrame(targetWidth: targetWidth, quality: quality, smartMode: false, usePng: usePng, afterSeq: sinceSeq, timeoutSec: 1.4)
     }
 
     func retryCaptureAfterWake() {
@@ -189,6 +211,9 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         frameLock.unlock()
         stopCaptureStream()
         startCaptureStream(targetWidth: w, displayIndex: activeDisplayIndex)
+        frameCond.lock()
+        frameCond.broadcast()
+        frameCond.unlock()
     }
 
     private func encodePixelBuffer(_ pixelBuffer: CVPixelBuffer, quality: Double, usePng: Bool) -> (data: Data, mime: String)? {
@@ -248,6 +273,9 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
                     self.captureBlockedByError = true
                     self.lastCaptureError = "录屏启动受限（已自动暂停重试防弹窗）：请确认 Mac 已勾选「屏幕录制」并重启过 App，然后点下方「唤醒并重连画面」。(\(error.localizedDescription))"
                     self.frameLock.unlock()
+                    self.frameCond.lock()
+                    self.frameCond.broadcast()
+                    self.frameCond.unlock()
                     DispatchQueue.main.async { self.hasScreenRecording = false }
                     return
                 }
@@ -313,6 +341,9 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
                         self.captureBlockedByError = false
                     }
                     self.frameLock.unlock()
+                    self.frameCond.lock()
+                    self.frameCond.broadcast()
+                    self.frameCond.unlock()
                     DispatchQueue.main.async {
                         self.isCapturing = (err == nil)
                     }
@@ -363,23 +394,92 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
+        let now = Date()
 
         frameLock.lock()
-        let quality = currentQuality
+        let sharpQ = currentQuality
+        let motionQ = currentMotionQuality
+        let smart = currentSmartMode
         let usePng = currentUsePng
+        let dt = now.timeIntervalSince(lastFrameEmitAt)
+        lastFrameEmitAt = now
         frameLock.unlock()
 
-        guard let encoded = encodePixelBuffer(pixelBuffer, quality: quality, usePng: usePng) else { return }
+        // Smart Motion/Still Dual-Stage Encoding:
+        // Fast lightweight JPEG while screen is actively changing -> razor-sharp frame as soon as motion settles (>0.32s)!
+        let isRapidMotion = smart && (dt < 0.30)
+        let chosenQ = isRapidMotion ? motionQ : sharpQ
+        let chosenPng = isRapidMotion ? false : usePng
+
+        guard let encoded = encodePixelBuffer(pixelBuffer, quality: chosenQ, usePng: chosenPng) else { return }
 
         frameLock.lock()
         latestJpeg = encoded.data
         latestMime = encoded.mime
         latestSeq &+= 1
+        latestIsSharp = !isRapidMotion
         latestScreenW = width
         latestScreenH = height
         lastCaptureError = nil
         captureBlockedByError = false
         frameLock.unlock()
+
+        frameCond.lock()
+        frameCond.broadcast()
+        frameCond.unlock()
+
+        // If we sent a fast motion frame, schedule a single deferred sharp keyframe 0.38s later once motion settles!
+        if isRapidMotion {
+            let cgCopy = ciContext.createCGImage(CIImage(cvPixelBuffer: pixelBuffer), from: CGRect(x: 0, y: 0, width: width, height: height))
+            scheduleSharpFollowup(cgImage: cgCopy, quality: sharpQ, usePng: usePng, width: width, height: height)
+        } else {
+            cancelSharpFollowup()
+        }
+    }
+
+    private func cancelSharpFollowup() {
+        sharpTimer?.cancel()
+        sharpTimer = nil
+    }
+
+    private func scheduleSharpFollowup(cgImage: CGImage?, quality: Double, usePng: Bool, width: Int, height: Int) {
+        cancelSharpFollowup()
+        guard let cg = cgImage else { return }
+        let t = DispatchSource.makeTimerSource(queue: captureQueue)
+        t.schedule(deadline: .now() + 0.38)
+        t.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.sharpTimer = nil
+            let ci = CIImage(cgImage: cg)
+            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            var data: Data? = nil
+            var mime = "image/jpeg"
+            if usePng, let png = self.ciContext.pngRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: [:]) {
+                data = png
+                mime = "image/png"
+            } else {
+                let opts: [CIImageRepresentationOption: Any] = [
+                    kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
+                ]
+                data = self.ciContext.jpegRepresentation(of: ci, colorSpace: cs, options: opts)
+            }
+            guard let finalData = data else { return }
+            self.frameLock.lock()
+            if !self.latestIsSharp {
+                self.latestJpeg = finalData
+                self.latestMime = mime
+                self.latestSeq &+= 1
+                self.latestIsSharp = true
+                self.latestScreenW = width
+                self.latestScreenH = height
+            }
+            self.frameLock.unlock()
+            self.frameCond.lock()
+            self.frameCond.broadcast()
+            self.frameCond.unlock()
+        }
+        t.resume()
+        sharpTimer = t
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

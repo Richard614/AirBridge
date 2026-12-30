@@ -346,8 +346,9 @@ final class NetworkEngine: NSObject {
     }
 
     private func handleHttpClient(_ fd: Int32, remoteIp: String) {
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         defer { Darwin.close(fd) }
 
         guard let req = readHttpHeader(fd) else { return }
@@ -384,6 +385,10 @@ final class NetworkEngine: NSObject {
         case ("GET", "/api/remote/frame"):
             guard requireRemoteAuth(fd, req: req) else { return }
             handleRemoteFrame(fd, req: req)
+
+        case ("GET", "/api/remote/stream"):
+            guard requireRemoteAuth(fd, req: req) else { return }
+            handleRemoteStream(fd, req: req)
 
         case ("POST", "/api/remote/input"):
             guard requireRemoteAuth(fd, req: req) else { return }
@@ -524,6 +529,58 @@ final class NetworkEngine: NSObject {
             "X-Screen-H": "\(frame.h)",
             "Access-Control-Expose-Headers": "X-Frame-Seq, X-Screen-W, X-Screen-H"
         ])
+    }
+
+    /// Persistent low-latency MJPEG push stream (1 warm TCP connection, TCP_NODELAY, zero per-frame handshake/slow-start!).
+    private func handleRemoteStream(_ fd: Int32, req: ParsedRequest) {
+        let w = Int(req.query["w"] ?? "1920") ?? 1920
+        let qInt = Int(req.query["q"] ?? "88") ?? 88
+        let smart = (req.query["smart"] ?? "1") != "0"
+        let usePng = (req.query["fmt"] ?? "").lowercased() == "png"
+        let quality = Double(max(40, min(98, qInt))) / 100.0
+
+        // Keep kernel TCP send buffer tight so stale frames never pile up on 5G!
+        var sndBuf: Int32 = 131072
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        let boundary = "airbridgeframe"
+        let head = "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: multipart/x-mixed-replace; boundary=\(boundary)\r\n" +
+            "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+            "Pragma: no-cache\r\n" +
+            "X-Accel-Buffering: no\r\n" +
+            "Access-Control-Allow-Origin: *\r\n" +
+            "Connection: close\r\n\r\n"
+        guard sendAll(fd, Data(head.utf8)) else { return }
+
+        var lastSeq: UInt64 = 0
+        while running && store.settings.remoteControlEnabled {
+            let frame = RemoteControlEngine.shared.waitForNextFrame(
+                targetWidth: w,
+                quality: quality,
+                smartMode: smart,
+                usePng: usePng,
+                afterSeq: lastSeq,
+                timeoutSec: 2.0
+            )
+            if frame.error != nil {
+                break
+            }
+            guard let data = frame.data else {
+                // Check if client closed the TCP connection while screen is static so we release threads & stop capture promptly
+                var peek: UInt8 = 0
+                let r = Darwin.recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT)
+                if r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    break
+                }
+                continue
+            }
+            lastSeq = frame.seq
+            let partHeader = "--\(boundary)\r\nContent-Type: \(frame.mime)\r\nContent-Length: \(data.count)\r\n\r\n"
+            if !sendAll(fd, Data(partHeader.utf8)) { break }
+            if !sendAll(fd, data) { break }
+            if !sendAll(fd, Data("\r\n".utf8)) { break }
+        }
     }
 
     private func handleRemoteInput(_ fd: Int32, req: ParsedRequest) {
