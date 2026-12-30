@@ -528,6 +528,68 @@ struct ContentView: View {
                     .toggleStyle(.switch)
                 }
 
+                // 0. Zero-App Native 5G IPv6 Direct Card (if home broadband provides global IPv6!)
+                if let ip6Remote = store.ipv6RemoteUrl, let ip6Hub = store.ipv6HubUrl {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Label("5G 零软件原生直连 · 公网 IPv6（免 Tailscale、延迟最低）", systemImage: "bolt.shield.fill")
+                                .font(.headline)
+                            Spacer()
+                            Text("已检测到公网 IPv6")
+                                .font(.caption)
+                                .fontWeight(.semibold)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3)
+                                .background(Capsule().fill(Color.green.opacity(0.18)))
+                                .foregroundColor(.green)
+                        }
+                        HStack(alignment: .center, spacing: 16) {
+                            if let qr = generateQrImage(from: ip6Remote) {
+                                Image(nsImage: qr)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .frame(width: 124, height: 124)
+                                    .padding(6)
+                                    .background(Color.white)
+                                    .cornerRadius(10)
+                            }
+                            VStack(alignment: .leading, spacing: 7) {
+                                Text("手机切 5G（不用开 Tailscale / 梯子）直接扫码测试：")
+                                    .font(.subheadline)
+                                    .fontWeight(.semibold)
+                                Text(ip6Remote)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .padding(7)
+                                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+                                HStack(spacing: 8) {
+                                    Button {
+                                        copyText(ip6Remote)
+                                        showToast("已复制 5G IPv6 远控链接")
+                                    } label: {
+                                        Label("复制 IPv6 远控链接", systemImage: "doc.on.doc")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+
+                                    Button {
+                                        copyText(ip6Hub)
+                                        showToast("已复制 5G IPv6 传文件链接")
+                                    } label: {
+                                        Label("复制 IPv6 传文件", systemImage: "folder")
+                                    }
+                                    .controlSize(.small)
+                                }
+                                Text("说明：全程强制 6 位 PIN 密码保护。如果手机 5G 扫码提示超时，只需在小米/家里路由器后台（192.168.31.1）关闭「IPv6 防火墙」或放行本机 8766 端口即可直连！")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 16).fill(Color(nsColor: .controlBackgroundColor)))
+                }
+
                 // 1. Primary 5G Permanent Direct Card: Tailscale Mesh (Zero TLS block in China 5G + Fixed URL forever!)
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {

@@ -371,6 +371,7 @@ enum RemoteClientHtml {
     let mode = 'screen'; // 'screen' | 'trackpad' | 'panel'
     let isExternal = false;
     let isTailscale = false;
+    let isIpv6Direct = false;
     let keepAwake = false;
     let displayCount = 1;
     let displayIndex = 0;
@@ -464,8 +465,9 @@ enum RemoteClientHtml {
         if (!d.ok) return showLock('无法连接 Mac 服务');
         isExternal = !!d.isExternal;
         isTailscale = !!d.isTailscale;
+        isIpv6Direct = !!d.isIpv6Direct;
         $('macTitle').textContent = d.deviceName || 'Mac mini';
-        const viaLabel = isTailscale ? '已通过 5G 私有专网 (Tailscale) 连上 ' : (isExternal ? '已通过外网隧道连上 ' : '已发现局域网 ');
+        const viaLabel = isIpv6Direct ? '已通过 5G 原生公网 IPv6 直连 ' : (isTailscale ? '已通过 5G 私有专网 (Tailscale) 连上 ' : (isExternal ? '已通过外网隧道连上 ' : '已发现局域网 '));
         $('lockSub').textContent = viaLabel + (d.deviceName || 'Mac') + '，请输入 6 位安全密码';
         $('qualBtn').textContent = QUALITIES[qIdx].label;
         if (d.authed) {
@@ -600,9 +602,9 @@ enum RemoteClientHtml {
     function updateBadge(ok) {
       $('dot').className = ok ? 'dot ok' : 'dot';
       const b = $('netBadge');
-      b.className = (isTailscale || isExternal) ? 'stat-pill ext' : 'stat-pill';
+      b.className = (isIpv6Direct || isTailscale || isExternal) ? 'stat-pill ext' : 'stat-pill';
       if (!ok) { b.textContent = '重连中...'; return; }
-      const prefix = isTailscale ? '5G专网' : (isExternal ? '外网隧道' : '局域网');
+      const prefix = isIpv6Direct ? '5G直连IPv6' : (isTailscale ? '5G专网' : (isExternal ? '外网隧道' : '局域网'));
       b.textContent = rttMs > 0 ? `${prefix} · ${rttMs}ms` : `${prefix} · 在线`;
     }
 

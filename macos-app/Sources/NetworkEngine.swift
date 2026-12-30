@@ -58,14 +58,18 @@ final class NetworkEngine: NSObject {
     func refreshIp() {
         let ip = Self.detectPrimaryLanIp()
         let tsIp = Self.detectTailscaleIp()
+        let ip6 = Self.detectGlobalIpv6()
         DispatchQueue.main.async {
             self.store.primaryIp = ip
             self.store.tailscaleIp = tsIp
+            self.store.globalIpv6 = ip6
             if self.running {
                 if let ip = ip {
                     self.store.statusBanner = "在线 · http://\(ip):\(self.store.settings.port)"
                 } else if let ts = tsIp {
                     self.store.statusBanner = "Tailscale 5G 在线 · http://\(ts):\(self.store.settings.port)"
+                } else if let ip6 = ip6 {
+                    self.store.statusBanner = "IPv6 在线 · http://[\(ip6)]:\(self.store.settings.port)"
                 } else {
                     self.store.statusBanner = "未检测到局域网 IP，请检查 Wi-Fi / 有线网络"
                 }
@@ -231,30 +235,64 @@ final class NetworkEngine: NSObject {
         }
     }
 
-    // MARK: - HTTP/1.1 + SSE Server (Port 8766)
+    // MARK: - HTTP/1.1 + SSE + MJPEG Dual-Stack Server (IPv4 + IPv6, Port 8766)
 
     private func startHttpServer(port: UInt16) {
         httpQueue.async { [weak self] in
             guard let self = self else { return }
-            let fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-            guard fd >= 0 else { return }
-            self.serverFd = fd
 
-            var yes: Int32 = 1
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-            setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+            // Try dual-stack IPv6 socket (accepts BOTH IPv6 and IPv4 via IPV6_V6ONLY = 0), fallback to IPv4 if needed
+            var fd = Darwin.socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP)
+            var usingDualStack = false
+            var bound: Int32 = -1
 
-            var addr = sockaddr_in()
-            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-            addr.sin_family = sa_family_t(AF_INET)
-            addr.sin_port = port.bigEndian
-            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+            if fd >= 0 {
+                var yes: Int32 = 1
+                var no: Int32 = 0
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &no, socklen_t(MemoryLayout<Int32>.size))
 
-            let bound = withUnsafePointer(to: &addr) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                var addr6 = sockaddr_in6()
+                addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+                addr6.sin6_family = sa_family_t(AF_INET6)
+                addr6.sin6_port = port.bigEndian
+                addr6.sin6_addr = in6addr_any
+
+                bound = withUnsafePointer(to: &addr6) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                    }
+                }
+                if bound == 0 {
+                    usingDualStack = true
+                } else {
+                    Darwin.close(fd)
+                    fd = -1
                 }
             }
+
+            if !usingDualStack {
+                fd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+                guard fd >= 0 else { return }
+                var yes: Int32 = 1
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+                setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+                var addr = sockaddr_in()
+                addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                addr.sin_family = sa_family_t(AF_INET)
+                addr.sin_port = port.bigEndian
+                addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+
+                bound = withUnsafePointer(to: &addr) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+            }
+
+            self.serverFd = fd
             guard bound == 0, Darwin.listen(fd, 64) == 0 else {
                 Darwin.close(fd)
                 self.serverFd = -1
@@ -271,8 +309,8 @@ final class NetworkEngine: NSObject {
             }
 
             while self.running && self.serverFd >= 0 {
-                var clientAddr = sockaddr_in()
-                var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                var clientAddr = sockaddr_storage()
+                var clientLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
                 let clientFd = withUnsafeMutablePointer(to: &clientAddr) {
                     $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                         Darwin.accept(fd, $0, &clientLen)
@@ -280,16 +318,39 @@ final class NetworkEngine: NSObject {
                 }
                 if clientFd < 0 { continue }
 
-                var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                var inAddr = clientAddr.sin_addr
-                inet_ntop(AF_INET, &inAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN))
-                let remoteIp = String(cString: ipBuf)
-
+                let remoteIp = Self.extractIpString(from: &clientAddr)
                 self.httpQueue.async {
                     self.handleHttpClient(clientFd, remoteIp: remoteIp)
                 }
             }
         }
+    }
+
+    private static func extractIpString(from storage: inout sockaddr_storage) -> String {
+        if storage.ss_family == sa_family_t(AF_INET6) {
+            var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            withUnsafePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { sin6 in
+                    var addr = sin6.pointee.sin6_addr
+                    inet_ntop(AF_INET6, &addr, &buf, socklen_t(INET6_ADDRSTRLEN))
+                }
+            }
+            let raw = String(cString: buf)
+            if raw.lowercased().hasPrefix("::ffff:") {
+                return String(raw.dropFirst(7))
+            }
+            return raw
+        } else if storage.ss_family == sa_family_t(AF_INET) {
+            var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            withUnsafePointer(to: &storage) { ptr in
+                ptr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                    var addr = sin.pointee.sin_addr
+                    inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN))
+                }
+            }
+            return String(cString: buf)
+        }
+        return "unknown"
     }
 
     private struct ParsedRequest {
@@ -368,7 +429,8 @@ final class NetworkEngine: NSObject {
         case ("GET", "/api/remote/ping"):
             let authed = store.isValidRemoteToken(req.extractRemoteToken())
             let isTs = Self.isTailscaleIp(remoteIp) || ((req.headers["host"] ?? "").hasPrefix("100."))
-            let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"remoteEnabled\":\(store.settings.remoteControlEnabled ? "true" : "false"),\"isExternal\":\(req.isExternalTunnel ? "true" : "false"),\"isTailscale\":\(isTs ? "true" : "false"),\"authed\":\(authed ? "true" : "false")}"
+            let isPub6 = Self.isPublicIpv6(remoteIp)
+            let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"remoteEnabled\":\(store.settings.remoteControlEnabled ? "true" : "false"),\"isExternal\":\(req.isExternalTunnel ? "true" : "false"),\"isTailscale\":\(isTs ? "true" : "false"),\"isIpv6Direct\":\(isPub6 ? "true" : "false"),\"authed\":\(authed ? "true" : "false")}"
             sendJson(fd, 200, json)
 
         case ("POST", "/api/remote/auth"):
@@ -414,29 +476,29 @@ final class NetworkEngine: NSObject {
         case ("POST", "/receive/text"):
             handleDirectAndroidText(fd, req: req, remoteIp: remoteIp)
 
-        // Zero-QR Web Hub endpoints (for iPhone & Android browsers! Protected by PIN when accessed over 5G external tunnel)
+        // Zero-QR Web Hub endpoints (for iPhone & Android browsers! Protected by PIN when accessed over 5G external tunnel or public IPv6)
         case ("POST", "/api/guest/hello"):
-            guard requireExternalPinIfNeeded(fd, req: req) else { return }
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleGuestHello(fd, req: req, remoteIp: remoteIp)
 
         case ("GET", "/api/status"):
-            guard requireExternalPinIfNeeded(fd, req: req) else { return }
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleWebStatus(fd, req: req)
 
         case ("GET", "/api/events"):
-            guard requireExternalPinIfNeeded(fd, req: req) else { return }
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleSse(fd, req: req)
 
         case ("POST", "/api/upload"), ("POST", "/api/quick-upload"):
-            guard requireExternalPinIfNeeded(fd, req: req) else { return }
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleWebUpload(fd, req: req, remoteIp: remoteIp)
 
         case ("POST", "/api/text"):
-            guard requireExternalPinIfNeeded(fd, req: req) else { return }
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleWebText(fd, req: req, remoteIp: remoteIp)
 
         case ("GET", let p) where p.hasPrefix("/api/download/"):
-            guard requireExternalPinIfNeeded(fd, req: req) else { return }
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             let itemId = String(p.dropFirst("/api/download/".count))
             handleWebDownload(fd, req: req, itemId: itemId)
 
@@ -464,8 +526,8 @@ final class NetworkEngine: NSObject {
 
     // MARK: - Remote Control & 5G External Tunnel Security Handlers
 
-    private func requireExternalPinIfNeeded(_ fd: Int32, req: ParsedRequest) -> Bool {
-        if !req.isExternalTunnel { return true }
+    private func requireExternalPinIfNeeded(_ fd: Int32, req: ParsedRequest, remoteIp: String) -> Bool {
+        if !req.isExternalTunnel && !Self.isPublicIpv6(remoteIp) { return true }
         if store.isValidRemoteToken(req.extractRemoteToken()) { return true }
         sendJson(fd, 401, "{\"ok\":false,\"needPin\":true,\"error\":\"5G 外网访问需要先输入 6 位远控密码\"}")
         return false
@@ -1296,6 +1358,46 @@ final class NetworkEngine: NSObject {
             }
         }
         return nil
+    }
+
+    static func isPublicIpv6(_ ip: String) -> Bool {
+        guard ip.contains(":") else { return false }
+        let low = ip.lowercased()
+        // Global unicast IPv6 starts with 2xxx: or 3xxx:
+        return low.hasPrefix("2") || low.hasPrefix("3")
+    }
+
+    static func detectGlobalIpv6() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var candidates: [(priority: Int, ip: String)] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let cur = ptr {
+            let iface = cur.pointee
+            let flags = Int32(iface.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp && !isLoopback, let addrPtr = iface.ifa_addr, addrPtr.pointee.sa_family == UInt8(AF_INET6) {
+                let name = String(cString: iface.ifa_name)
+                if name.hasPrefix("en") {
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(addrPtr, socklen_t(addrPtr.pointee.sa_len), &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let raw = String(cString: hostBuf)
+                        let ip = raw.split(separator: "%").first.map(String.init) ?? raw
+                        if isPublicIpv6(ip) {
+                            // Prefer stable DHCPv6 (contains "::") or first secured autoconf address on en0/en1
+                            let basePrio = name == "en0" ? 0 : (name == "en1" ? 10 : 20)
+                            let bonus = ip.contains("::") ? 0 : 1
+                            candidates.append((basePrio + bonus, ip))
+                        }
+                    }
+                }
+            }
+            ptr = iface.ifa_next
+        }
+        return candidates.sorted { $0.priority < $1.priority }.first?.ip
     }
 
     static func isTailscaleIp(_ ip: String) -> Bool {
