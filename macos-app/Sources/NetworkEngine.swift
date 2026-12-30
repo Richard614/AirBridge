@@ -481,7 +481,8 @@ final class NetworkEngine: NSObject {
         let res = store.verifyRemotePin(pin, clientIp: clientKey)
         if let tok = res.token {
             let enc = tok.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? tok
-            let cookie = "ab_rtoken=\(enc); Path=/; Max-Age=2592000; SameSite=Lax"
+            let secFlag = req.isExternalTunnel ? "; Secure" : ""
+            let cookie = "ab_rtoken=\(enc); Path=/; Max-Age=2592000; SameSite=Lax\(secFlag)"
             let body = "{\"ok\":true,\"token\":\"\(AppStore.escapeJson(tok))\",\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\"}"
             notifyUser(title: "灵犀远控 · 新设备已连入", body: "远程控制会话已通过 PIN 码验证（来源：\(clientKey)）")
             sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(body.utf8), extraHeaders: ["Set-Cookie": cookie])
@@ -1108,7 +1109,37 @@ final class NetworkEngine: NSObject {
 
     private func readRequestBodyData(_ fd: Int32, req: ParsedRequest, maxBytes: Int) -> Data {
         var out = Data()
-        if req.contentLength > 0 {
+        if req.isChunked {
+            var buf = req.initialBody
+            func fill(_ needed: Int) -> Bool {
+                var tmp = [UInt8](repeating: 0, count: 8192)
+                while buf.count < needed {
+                    let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+                    if n <= 0 { return false }
+                    buf.append(tmp, count: n)
+                }
+                return true
+            }
+            let crlf = Data("\r\n".utf8)
+            while out.count < maxBytes {
+                var lineRange = buf.range(of: crlf)
+                while lineRange == nil {
+                    var tmp = [UInt8](repeating: 0, count: 8192)
+                    let n = Darwin.recv(fd, &tmp, tmp.count, 0)
+                    if n <= 0 { return out }
+                    buf.append(tmp, count: n)
+                    lineRange = buf.range(of: crlf)
+                }
+                let sizeStr = String(data: buf[..<lineRange!.lowerBound], encoding: .utf8)?
+                    .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? "0"
+                buf.removeSubrange(..<lineRange!.upperBound)
+                guard let chunkLen = Int(sizeStr, radix: 16), chunkLen > 0 else { break }
+                if !fill(chunkLen + 2) { break }
+                let take = min(chunkLen, maxBytes - out.count)
+                out.append(buf.prefix(take))
+                buf.removeFirst(chunkLen + 2)
+            }
+        } else if req.contentLength > 0 {
             let target = min(Int(req.contentLength), maxBytes)
             if !req.initialBody.isEmpty {
                 out.append(req.initialBody.prefix(target))
@@ -1138,8 +1169,10 @@ final class NetworkEngine: NSObject {
         extraHeaders: [String: String] = [:]
     ) {
         var head = "HTTP/1.1 \(status) \(reason)\r\n"
-        head += "Content-Type: \(contentType)\r\n"
-        head += "Content-Length: \(body.count)\r\n"
+        if status != 204 {
+            head += "Content-Type: \(contentType)\r\n"
+            head += "Content-Length: \(body.count)\r\n"
+        }
         if extraHeaders["Cache-Control"] == nil {
             head += "Cache-Control: no-store\r\n"
         }
@@ -1151,7 +1184,7 @@ final class NetworkEngine: NSObject {
         }
         head += "Connection: close\r\n\r\n"
         _ = sendAll(fd, Data(head.utf8))
-        if !body.isEmpty {
+        if status != 204 && !body.isEmpty {
             _ = sendAll(fd, body)
         }
     }
