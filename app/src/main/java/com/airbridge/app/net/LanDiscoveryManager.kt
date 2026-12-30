@@ -98,13 +98,38 @@ class LanDiscoveryManager(
             val myIps = NetworkUtils.getLocalIpv4Addresses()
             val gate = Semaphore(64)
 
-            // 1. Immediately probe saved contacts' last known IPs (covers cross-subnet router setups too!)
+            // 0. Probe configured 5G Remote PC (e.g. Tailscale 100.x.x.x) first — works even on pure 5G cellular!
+            val settings = repository.settings.value
+            val configuredRemoteHost = settings.remoteHost.trim()
+            if (configuredRemoteHost.isNotBlank() && configuredRemoteHost !in myIps) {
+                val remotePeer = probePcHost(configuredRemoteHost, settings.remotePort, timeoutMs = 1_800)
+                if (remotePeer != null) {
+                    if (remotePeer.name.isNotBlank() && remotePeer.name != settings.remoteName) {
+                        repository.updateSettings { it.copy(remoteName = remotePeer.name) }
+                    }
+                    val existing = repository.findContactByPeerIdOrIp(remotePeer.id, configuredRemoteHost)
+                    repository.upsertNearbyPeer(
+                        if (existing != null) {
+                            remotePeer.copy(
+                                id = existing.id,
+                                name = existing.name,
+                                token = existing.token,
+                                isTrustedContact = true,
+                                contactId = existing.id
+                            )
+                        } else remotePeer
+                    )
+                }
+            }
+
+            // 1. Immediately probe saved contacts' last known IPs (covers cross-subnet & Tailscale contacts too!)
             val savedJobs = repository.contacts.value
                 .filter { !it.lastIp.isNullOrBlank() && it.lastIp !in myIps }
                 .map { contact ->
                     async(Dispatchers.IO) {
                         gate.withPermit {
-                            val peer = probePcHost(contact.lastIp!!, contact.peerPort ?: 8766, timeoutMs = 450)
+                            val timeout = if (isTailscaleIp(contact.lastIp)) 1_500 else 500
+                            val peer = probePcHost(contact.lastIp!!, contact.peerPort ?: 8766, timeoutMs = timeout)
                             if (peer != null) {
                                 repository.upsertNearbyPeer(
                                     peer.copy(
@@ -121,8 +146,8 @@ class LanDiscoveryManager(
                 }
             savedJobs.awaitAll()
 
-            // 2. Parallel fast TCP probe across current /24 subnet on port 8766
-            val primaryIp = myIps.firstOrNull() ?: return@launch
+            // 2. Parallel fast TCP probe across true local LAN /24 subnet on port 8766 (skip 100.64/10 Tailscale CGNAT!)
+            val primaryIp = myIps.firstOrNull { !isTailscaleIp(it) } ?: return@launch
             val parts = primaryIp.split('.')
             if (parts.size != 4) return@launch
             val prefix = "${parts[0]}.${parts[1]}.${parts[2]}"
@@ -339,8 +364,17 @@ class LanDiscoveryManager(
         private const val TAG = "LanDiscoveryManager"
         const val UDP_DISCOVERY_PORT = 45876
 
+        fun isTailscaleIp(ip: String?): Boolean {
+            if (ip.isNullOrBlank()) return false
+            val parts = ip.trim().split('.')
+            if (parts.size != 4) return false
+            val a = parts[0].toIntOrNull() ?: return false
+            val b = parts[1].toIntOrNull() ?: return false
+            return a == 100 && b in 64..127
+        }
+
         /**
-         * Directly pushes a local Android Uri straight to a discovered macOS AirBridge agent over LAN HTTP.
+         * Directly pushes a local Android Uri straight to a discovered macOS/Windows AirBridge agent over LAN or 5G Tailscale HTTP.
          */
         fun probePcHost(ip: String, port: Int = 8766, timeoutMs: Int = 5_000): NearbyPeer? {
             return try {
@@ -356,10 +390,11 @@ class LanDiscoveryManager(
                     val json = JSONObject(body)
                     if (!json.optBoolean("ok", false)) return null
                     val name = json.optString("deviceName", "电脑 ($ip)")
+                    val modelLabel = if (isTailscaleIp(ip)) "5G 远程直连 · 灵犀电脑端" else "电脑 · 灵犀接收端"
                     NearbyPeer(
                         id = "pc_$ip",
                         name = name,
-                        deviceModel = "电脑 · 灵犀接收端",
+                        deviceModel = modelLabel,
                         ip = ip,
                         port = port,
                         kind = NearbyPeerKind.MAC_AGENT,
@@ -396,8 +431,8 @@ class LanDiscoveryManager(
             val conn = WifiNetworkBinder.openLanConnection(url).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 8_000
-                readTimeout = 60_000
+                connectTimeout = 12_000
+                readTimeout = 300_000
                 setRequestProperty("Content-Type", mimeType)
                 setRequestProperty("X-File-Name", URLEncoder.encode(displayName, "UTF-8"))
                 setRequestProperty("X-Sender-Name", URLEncoder.encode(senderName, "UTF-8"))
@@ -446,8 +481,8 @@ class LanDiscoveryManager(
             val conn = WifiNetworkBinder.openLanConnection(url).apply {
                 requestMethod = "POST"
                 doOutput = true
-                connectTimeout = 6_000
-                readTimeout = 15_000
+                connectTimeout = 10_000
+                readTimeout = 20_000
                 setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 setFixedLengthStreamingMode(payload.size)
             }

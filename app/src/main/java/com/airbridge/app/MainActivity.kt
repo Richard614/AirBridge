@@ -87,7 +87,14 @@ class MainActivity : ComponentActivity() {
                     }
                     if (peer != null) {
                         repo.upsertNearbyPeer(peer)
-                        Toast.makeText(this@MainActivity, "已自动直连电脑：${peer.name}", Toast.LENGTH_SHORT).show()
+                        if (LanDiscoveryManager.isTailscaleIp(host)) {
+                            repo.updateSettings {
+                                it.copy(remoteHost = host, remotePort = port, remoteName = peer.name)
+                            }
+                            Toast.makeText(this@MainActivity, "已绑定 5G 远程电脑：${peer.name}", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this@MainActivity, "已自动直连电脑：${peer.name}", Toast.LENGTH_SHORT).show()
+                        }
                     } else {
                         Toast.makeText(this@MainActivity, "无法连接 $host:$port，请确认电脑已放行防火墙", Toast.LENGTH_LONG).show()
                     }

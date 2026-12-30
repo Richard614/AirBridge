@@ -639,6 +639,9 @@ class ContactRepository(private val context: Context) {
                     .put("port", s.port)
                     .put("autoSavePhotosToGallery", s.autoSavePhotosToGallery)
                     .put("autoCopyIncomingText", s.autoCopyIncomingText)
+                    .put("remoteHost", s.remoteHost)
+                    .put("remotePort", s.remotePort)
+                    .put("remoteName", s.remoteName)
             )
 
             val contactsArr = JSONArray()
@@ -704,7 +707,10 @@ class ContactRepository(private val context: Context) {
                     mdnsAlias = s.optString("mdnsAlias", "airbridge"),
                     port = s.optInt("port", 8765),
                     autoSavePhotosToGallery = s.optBoolean("autoSavePhotosToGallery", true),
-                    autoCopyIncomingText = s.optBoolean("autoCopyIncomingText", true)
+                    autoCopyIncomingText = s.optBoolean("autoCopyIncomingText", true),
+                    remoteHost = s.optString("remoteHost", ""),
+                    remotePort = s.optInt("remotePort", 8766),
+                    remoteName = s.optString("remoteName", "")
                 )
             }
 

@@ -89,7 +89,10 @@ data class AppSettings(
     val mdnsAlias: String = "airbridge",
     val port: Int = 8765,
     val autoSavePhotosToGallery: Boolean = true,
-    val autoCopyIncomingText: Boolean = true
+    val autoCopyIncomingText: Boolean = true,
+    val remoteHost: String = "",
+    val remotePort: Int = 8766,
+    val remoteName: String = ""
 ) {
     val mdnsHost: String
         get() {

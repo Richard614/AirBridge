@@ -143,8 +143,19 @@ fun AirBridgeScreen(
     var selectedTab by remember { mutableIntStateOf(0) }
     var showQrFallbackDialog by remember { mutableStateOf(false) }
     var showManualConnectDialog by remember { mutableStateOf(false) }
+    var showRemoteConfigDialog by remember { mutableStateOf(false) }
     var showTextComposer by remember { mutableStateOf(false) }
     var passivePeerHelpTarget by remember { mutableStateOf<NearbyPeer?>(null) }
+
+    fun openRemoteControlUrl(host: String, port: Int) {
+        val url = "http://$host:$port/remote"
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "无法打开浏览器：$url", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     // Staged files/media/text picked right from the Home screen before picking a device
     var stagedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
@@ -382,6 +393,7 @@ fun AirBridgeScreen(
             when (selectedTab) {
                 0 -> HomeTab(
                     runtimeState = runtimeState,
+                    settings = settings,
                     contacts = contacts,
                     nearbyPeers = nearbyPeers,
                     stagedUris = stagedUris,
@@ -409,9 +421,31 @@ fun AirBridgeScreen(
                     },
                     onScanNow = {
                         AirBridgeService.scanNow(context)
-                        Toast.makeText(context, "正在刷新局域网设备...", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, "正在刷新局域网与 5G 远程设备...", Toast.LENGTH_SHORT).show()
                     },
                     onOpenManualConnect = { showManualConnectDialog = true },
+                    onOpenRemoteConfig = { showRemoteConfigDialog = true },
+                    onSendToRemoteHost = {
+                        val rHost = settings.remoteHost.trim()
+                        val rPort = settings.remotePort
+                        if (rHost.isBlank()) {
+                            showRemoteConfigDialog = true
+                        } else {
+                            sendToPeer(
+                                peerId = "pc_$rHost",
+                                peerName = settings.remoteName.ifBlank { "远程电脑 ($rHost)" },
+                                peerModel = "5G 远程直连 · 灵犀电脑端",
+                                peerKind = NearbyPeerKind.MAC_AGENT,
+                                peerIp = rHost,
+                                peerPort = rPort,
+                                peerToken = "pc_$rHost",
+                                isTrusted = true,
+                                uris = stagedUris,
+                                text = stagedText
+                            )
+                        }
+                    },
+                    onOpenRemoteControl = { host, port -> openRemoteControlUrl(host, port) },
                     onCopyAddress = {
                         copyToClipboard(context, runtimeState.bestReachableUrl)
                         Toast.makeText(context, "已复制局域网直连地址：${runtimeState.bestReachableUrl}", Toast.LENGTH_SHORT).show()
@@ -539,13 +573,60 @@ fun AirBridgeScreen(
                     }
                     if (result != null) {
                         repository.upsertNearbyPeer(result)
-                        Toast.makeText(context, "已连接电脑：${result.name} (${result.ip})", Toast.LENGTH_SHORT).show()
+                        if (LanDiscoveryManager.isTailscaleIp(host)) {
+                            repository.updateSettings {
+                                it.copy(remoteHost = host, remotePort = port, remoteName = result.name)
+                            }
+                            Toast.makeText(context, "已绑定 5G 远程电脑：${result.name} (${result.ip})", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "已连接电脑：${result.name} (${result.ip})", Toast.LENGTH_SHORT).show()
+                        }
                     } else {
-                        Toast.makeText(context, "连不上 $host:$port，请确认电脑已放行防火墙且在同一局域网", Toast.LENGTH_LONG).show()
+                        Toast.makeText(context, "连不上 $host:$port，请确认电脑已放行防火墙（或双方已开启 Tailscale）", Toast.LENGTH_LONG).show()
                     }
                 }
             },
             onDismiss = { showManualConnectDialog = false }
+        )
+    }
+
+    // 5G Remote PC (Tailscale / Fixed IP) Config Dialog
+    if (showRemoteConfigDialog) {
+        RemoteHostConfigDialog(
+            initialHost = settings.remoteHost,
+            initialPort = settings.remotePort,
+            onSaveAndConnect = { rawInput ->
+                val cleaned = rawInput.trim()
+                    .removePrefix("http://")
+                    .removePrefix("https://")
+                    .substringBefore('/')
+                val host = cleaned.substringBefore(':').trim()
+                val port = cleaned.substringAfter(':', "8766").toIntOrNull() ?: 8766
+                if (host.isBlank()) {
+                    Toast.makeText(context, "请输入电脑的 Tailscale IP，例如 100.117.108.82", Toast.LENGTH_SHORT).show()
+                    return@RemoteHostConfigDialog
+                }
+                showRemoteConfigDialog = false
+                repository.updateSettings { it.copy(remoteHost = host, remotePort = port) }
+                scope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        LanDiscoveryManager.probePcHost(host, port, timeoutMs = 4_000)
+                    }
+                    if (result != null) {
+                        repository.updateSettings { it.copy(remoteHost = host, remotePort = port, remoteName = result.name) }
+                        repository.upsertNearbyPeer(result)
+                        Toast.makeText(context, "5G 远程电脑已连通：${result.name} ($host)", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(context, "已保存地址 $host:$port（暂未连上，请确认手机和电脑都已开启 Tailscale）", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onClear = {
+                showRemoteConfigDialog = false
+                repository.updateSettings { it.copy(remoteHost = "", remoteName = "") }
+                Toast.makeText(context, "已清除远程电脑配置", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showRemoteConfigDialog = false }
         )
     }
 
@@ -710,6 +791,7 @@ fun AirBridgeScreen(
 @Composable
 private fun HomeTab(
     runtimeState: ServerRuntimeState,
+    settings: AppSettings,
     contacts: List<TrustedContact>,
     nearbyPeers: List<NearbyPeer>,
     stagedUris: List<Uri>,
@@ -722,6 +804,9 @@ private fun HomeTab(
     onClearStaged: () -> Unit,
     onScanNow: () -> Unit,
     onOpenManualConnect: () -> Unit,
+    onOpenRemoteConfig: () -> Unit,
+    onSendToRemoteHost: () -> Unit,
+    onOpenRemoteControl: (String, Int) -> Unit,
     onCopyAddress: () -> Unit,
     onShowQrFallback: () -> Unit,
     onSendToContact: (TrustedContact) -> Unit,
@@ -854,6 +939,101 @@ private fun HomeTab(
             }
         }
 
+        // 1.5. 5G Remote Transfer & Remote Control Card (Tailscale / Fixed Remote PC!)
+        item {
+            val rHost = settings.remoteHost.trim()
+            val rPort = settings.remotePort
+            val isRemoteOnline = rHost.isNotBlank() && nearbyPeers.any { it.ip == rHost && it.kind == NearbyPeerKind.MAC_AGENT }
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isRemoteOnline) MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    else MaterialTheme.colorScheme.surface
+                )
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = if (isRemoteOnline) Color(0xFFDCFCE7) else MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Rounded.Bolt,
+                                    contentDescription = null,
+                                    tint = if (isRemoteOnline) Color(0xFF15803D) else MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (rHost.isNotBlank()) "5G 远程电脑 · ${settings.remoteName.ifBlank { rHost }}" else "5G 远程传输 & 远程控制",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (rHost.isNotBlank()) {
+                                    if (isRemoteOnline) "5G 专网已在线 ($rHost:$rPort) · 双向无损互传"
+                                    else "已绑定 $rHost:$rPort · 出门开 Tailscale 即可 5G 直传"
+                                } else {
+                                    "绑定家里 Mac 的 Tailscale 地址后，出门 5G 也能无损传图/视频和远程控屏"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isRemoteOnline) Color(0xFF15803D) else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        TextButton(onClick = onOpenRemoteConfig, contentPadding = PaddingValues(horizontal = 8.dp)) {
+                            Text(if (rHost.isNotBlank()) "修改" else "配置")
+                        }
+                    }
+
+                    if (rHost.isNotBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onSendToRemoteHost,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(vertical = 9.dp)
+                            ) {
+                                Icon(Icons.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(if (stagedCount > 0) "5G 远程发送 ($stagedCount)" else "5G 远程传文件")
+                            }
+                            OutlinedButton(
+                                onClick = { onOpenRemoteControl(rHost, rPort) },
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 9.dp)
+                            ) {
+                                Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("远程控制")
+                            }
+                        }
+                    } else {
+                        FilledTonalButton(
+                            onClick = onOpenRemoteConfig,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Rounded.LaptopMac, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("一键绑定 5G 远程电脑（Tailscale IP）")
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Trusted Contacts Section
         if (contacts.isNotEmpty()) {
             item {
@@ -864,13 +1044,17 @@ private fun HomeTab(
                 )
             }
             items(contacts, key = { "c_${it.id}" }) { contact ->
-                val isOnline = runtimeState.onlineContactIds.contains(contact.id) ||
-                    nearbyPeers.any { (it.contactId == contact.id || it.ip == contact.lastIp) && it.kind == NearbyPeerKind.MAC_AGENT }
+                val activePeer = nearbyPeers.firstOrNull { (it.contactId == contact.id || it.ip == contact.lastIp) && it.kind == NearbyPeerKind.MAC_AGENT }
+                val isOnline = runtimeState.onlineContactIds.contains(contact.id) || activePeer != null
+                val remoteIp = activePeer?.ip ?: contact.lastIp
+                val remotePort = activePeer?.port?.takeIf { it > 0 } ?: contact.peerPort ?: 8766
+                val canRemoteControl = (contact.peerKind == NearbyPeerKind.MAC_AGENT || activePeer?.kind == NearbyPeerKind.MAC_AGENT) && !remoteIp.isNullOrBlank()
                 ContactSendCard(
                     contact = contact,
                     isOnline = isOnline,
                     hasStaged = stagedCount > 0,
-                    onSend = { onSendToContact(contact) }
+                    onSend = { onSendToContact(contact) },
+                    onRemoteControl = if (canRemoteControl) ({ onOpenRemoteControl(remoteIp!!, remotePort) }) else null
                 )
             }
         }
@@ -966,7 +1150,10 @@ private fun HomeTab(
                     peer = peer,
                     hasStaged = stagedCount > 0,
                     onSend = { onSendToNearbyPeer(peer) },
-                    onAddContact = { onQuickAddContact(peer) }
+                    onAddContact = { onQuickAddContact(peer) },
+                    onRemoteControl = if (peer.kind == NearbyPeerKind.MAC_AGENT && peer.ip.isNotBlank()) {
+                        { onOpenRemoteControl(peer.ip, peer.port.takeIf { it > 0 } ?: 8766) }
+                    } else null
                 )
             }
         }
@@ -1010,7 +1197,8 @@ private fun ContactSendCard(
     contact: TrustedContact,
     isOnline: Boolean,
     hasStaged: Boolean,
-    onSend: () -> Unit
+    onSend: () -> Unit,
+    onRemoteControl: (() -> Unit)? = null
 ) {
     val isMac = contact.deviceModel.contains("mac", ignoreCase = true) ||
         contact.name.contains("mac", ignoreCase = true)
@@ -1071,6 +1259,11 @@ private fun ContactSendCard(
                     )
                 }
             }
+            if (onRemoteControl != null) {
+                IconButton(onClick = onRemoteControl) {
+                    Icon(Icons.Rounded.OpenInNew, contentDescription = "远程控制", tint = MaterialTheme.colorScheme.primary)
+                }
+            }
             Button(
                 onClick = onSend,
                 shape = RoundedCornerShape(12.dp),
@@ -1089,7 +1282,8 @@ private fun NearbyPeerCard(
     peer: NearbyPeer,
     hasStaged: Boolean,
     onSend: () -> Unit,
-    onAddContact: () -> Unit
+    onAddContact: () -> Unit,
+    onRemoteControl: (() -> Unit)? = null
 ) {
     val isMac = peer.deviceModel.contains("mac", ignoreCase = true) ||
         peer.name.contains("mac", ignoreCase = true) ||
@@ -1160,6 +1354,17 @@ private fun NearbyPeerCard(
                             else -> "发送文件/媒体"
                         }
                     )
+                }
+                if (onRemoteControl != null) {
+                    OutlinedButton(
+                        onClick = onRemoteControl,
+                        shape = RoundedCornerShape(11.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("远控")
+                    }
                 }
                 if (isReadyDirect) {
                     OutlinedButton(
@@ -1475,6 +1680,56 @@ private fun ContactsAndSettingsTab(
             }
         }
     }
+}
+
+@Composable
+private fun RemoteHostConfigDialog(
+    initialHost: String,
+    initialPort: Int,
+    onSaveAndConnect: (String) -> Unit,
+    onClear: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var input by remember(initialHost, initialPort) {
+        mutableStateOf(
+            if (initialHost.isBlank()) ""
+            else if (initialPort == 8766) initialHost else "$initialHost:$initialPort"
+        )
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.Bolt, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+        title = { Text("配置 5G 远程电脑（Tailscale）") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "填入电脑「灵犀隔空 → 远程控制」页面显示的 Tailscale 永久 IP（例如 100.117.108.82）。绑定后出门用 5G 打开 Tailscale 即可双向无损传文件并一键远程控制电脑：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it },
+                    placeholder = { Text("例如：100.117.108.82") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = { onSaveAndConnect(input) }, enabled = input.isNotBlank()) {
+                Text("保存并测试连接")
+            }
+        },
+        dismissButton = {
+            Row {
+                if (initialHost.isNotBlank()) {
+                    TextButton(onClick = onClear) { Text("清除") }
+                }
+                TextButton(onClick = onDismiss) { Text("取消") }
+            }
+        }
+    )
 }
 
 @Composable

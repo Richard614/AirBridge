@@ -49,14 +49,30 @@ class MacHubSyncClient(
         stop()
         monitorJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
-                val macPeer = repository.nearbyPeers.value.firstOrNull {
-                    it.kind == NearbyPeerKind.MAC_AGENT && it.ip.isNotBlank() && it.port > 0
+                val lanMac = repository.nearbyPeers.value.firstOrNull {
+                    it.kind == NearbyPeerKind.MAC_AGENT && it.ip.isNotBlank() && it.port > 0 && !LanDiscoveryManager.isTailscaleIp(it.ip)
                 }
-                if (macPeer != null) {
-                    val endpoint = "${macPeer.ip}:${macPeer.port}"
+                val anyMac = lanMac ?: repository.nearbyPeers.value.firstOrNull {
+                    it.kind == NearbyPeerKind.MAC_AGENT && it.ip.isNotBlank() && it.port > 0
+                } ?: run {
+                    val s = repository.settings.value
+                    val rHost = s.remoteHost.trim()
+                    if (rHost.isNotBlank()) {
+                        NearbyPeer(
+                            id = "pc_$rHost",
+                            name = s.remoteName.ifBlank { "远程电脑 ($rHost)" },
+                            deviceModel = "5G 远程直连 · 灵犀电脑端",
+                            ip = rHost,
+                            port = s.remotePort,
+                            kind = NearbyPeerKind.MAC_AGENT
+                        )
+                    } else null
+                }
+                if (anyMac != null) {
+                    val endpoint = "${anyMac.ip}:${anyMac.port}"
                     if (endpoint != currentMacEndpoint || sseJob?.isActive != true) {
                         currentMacEndpoint = endpoint
-                        startSseLoop(macPeer)
+                        startSseLoop(anyMac)
                     }
                 }
                 delay(4_000L)
@@ -227,8 +243,8 @@ class MacHubSyncClient(
         val url = URL("$baseUrl/api/download/${URLEncoder.encode(itemId, "UTF-8")}?token=$encTok")
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 60_000
+            connectTimeout = 12_000
+            readTimeout = 300_000
         }
         try {
             if (conn.responseCode !in 200..299) return
