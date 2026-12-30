@@ -60,18 +60,22 @@ final class NetworkEngine: NSObject {
         let tsIp = Self.detectTailscaleIp()
         let ip6 = Self.detectGlobalIpv6()
         DispatchQueue.main.async {
-            self.store.primaryIp = ip
-            self.store.tailscaleIp = tsIp
-            self.store.globalIpv6 = ip6
+            if self.store.primaryIp != ip { self.store.primaryIp = ip }
+            if self.store.tailscaleIp != tsIp { self.store.tailscaleIp = tsIp }
+            if self.store.globalIpv6 != ip6 { self.store.globalIpv6 = ip6 }
             if self.running {
+                let newBanner: String
                 if let ip = ip {
-                    self.store.statusBanner = "在线 · http://\(ip):\(self.store.settings.port)"
+                    newBanner = "在线 · http://\(ip):\(self.store.settings.port)"
                 } else if let ts = tsIp {
-                    self.store.statusBanner = "Tailscale 5G 在线 · http://\(ts):\(self.store.settings.port)"
+                    newBanner = "Tailscale 5G 在线 · http://\(ts):\(self.store.settings.port)"
                 } else if let ip6 = ip6 {
-                    self.store.statusBanner = "IPv6 在线 · http://[\(ip6)]:\(self.store.settings.port)"
+                    newBanner = "IPv6 在线 · http://[\(ip6)]:\(self.store.settings.port)"
                 } else {
-                    self.store.statusBanner = "未检测到局域网 IP，请检查 Wi-Fi / 有线网络"
+                    newBanner = "未检测到局域网 IP，请检查 Wi-Fi / 有线网络"
+                }
+                if self.store.statusBanner != newBanner {
+                    self.store.statusBanner = newBanner
                 }
             }
         }
@@ -410,15 +414,54 @@ final class NetworkEngine: NSObject {
         var one: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
-        defer { Darwin.close(fd) }
+        // Prevent stalled 5G sockets from blocking threads forever (30s recv for large uploads, 10s send; MJPEG tightens send to 5s)
+        var rcvTv = timeval(tv_sec: 30, tv_usec: 0)
+        var sndTv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
 
-        guard let req = readHttpHeader(fd) else { return }
-
-        if req.method == "OPTIONS" {
-            sendResponse(fd, status: 204, reason: "No Content", contentType: "text/plain", body: Data())
-            return
+        var handedOffToDedicatedThread = false
+        defer {
+            if !handedOffToDedicatedThread {
+                Darwin.close(fd)
+            }
         }
 
+        autoreleasepool {
+            guard let req = readHttpHeader(fd) else { return }
+
+            if req.method == "OPTIONS" {
+                sendResponse(fd, status: 204, reason: "No Content", contentType: "text/plain", body: Data())
+                return
+            }
+
+            switch (req.method, req.path) {
+            case ("GET", "/api/remote/stream"):
+                guard requireRemoteAuth(fd, req: req) else { return }
+                // Detach long-lived MJPEG stream onto its own Thread so it NEVER consumes GCD's 64-thread httpQueue pool!
+                handedOffToDedicatedThread = true
+                Thread.detachNewThread { [weak self] in
+                    defer { Darwin.close(fd) }
+                    self?.handleRemoteStream(fd, req: req)
+                }
+                return
+
+            case ("GET", "/api/events"):
+                guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
+                handedOffToDedicatedThread = true
+                Thread.detachNewThread { [weak self] in
+                    defer { Darwin.close(fd) }
+                    self?.handleSse(fd, req: req)
+                }
+                return
+
+            default:
+                dispatchShortHttpRequest(fd, req: req, remoteIp: remoteIp)
+            }
+        }
+    }
+
+    private func dispatchShortHttpRequest(_ fd: Int32, req: ParsedRequest, remoteIp: String) {
         switch (req.method, req.path) {
         case ("GET", "/"), ("GET", "/index.html"), ("GET", "/pair"):
             sendResponse(fd, status: 200, reason: "OK", contentType: "text/html; charset=utf-8", body: Data(WebClientHtml.html.utf8))
@@ -447,10 +490,6 @@ final class NetworkEngine: NSObject {
         case ("GET", "/api/remote/frame"):
             guard requireRemoteAuth(fd, req: req) else { return }
             handleRemoteFrame(fd, req: req)
-
-        case ("GET", "/api/remote/stream"):
-            guard requireRemoteAuth(fd, req: req) else { return }
-            handleRemoteStream(fd, req: req)
 
         case ("POST", "/api/remote/input"):
             guard requireRemoteAuth(fd, req: req) else { return }
@@ -484,10 +523,6 @@ final class NetworkEngine: NSObject {
         case ("GET", "/api/status"):
             guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleWebStatus(fd, req: req)
-
-        case ("GET", "/api/events"):
-            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
-            handleSse(fd, req: req)
 
         case ("POST", "/api/upload"), ("POST", "/api/quick-upload"):
             guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
@@ -593,7 +628,7 @@ final class NetworkEngine: NSObject {
         ])
     }
 
-    /// Persistent low-latency MJPEG push stream (1 warm TCP connection, TCP_NODELAY, zero per-frame handshake/slow-start!).
+    /// Persistent low-latency MJPEG push stream (dedicated thread, single active stream gen, TCP_NODELAY, 6s send timeout, autoreleasepool per frame!).
     private func handleRemoteStream(_ fd: Int32, req: ParsedRequest) {
         let w = Int(req.query["w"] ?? "1920") ?? 1920
         let qInt = Int(req.query["q"] ?? "88") ?? 88
@@ -601,9 +636,14 @@ final class NetworkEngine: NSObject {
         let usePng = (req.query["fmt"] ?? "").lowercased() == "png"
         let quality = Double(max(40, min(98, qInt))) / 100.0
 
-        // Keep kernel TCP send buffer tight so stale frames never pile up on 5G!
+        // Evict any older stale MJPEG stream immediately so threads never accumulate!
+        let myGen = RemoteControlEngine.shared.beginNewStreamGeneration()
+
+        // Keep kernel TCP send buffer tight and 5s send timeout so stale frames/dead 5G links exit cleanly!
         var sndBuf: Int32 = 131072
         setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+        var streamSndTv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &streamSndTv, socklen_t(MemoryLayout<timeval>.size))
 
         let boundary = "airbridgeframe"
         let head = "HTTP/1.1 200 OK\r\n" +
@@ -616,32 +656,37 @@ final class NetworkEngine: NSObject {
         guard sendAll(fd, Data(head.utf8)) else { return }
 
         var lastSeq: UInt64 = 0
-        while running && store.settings.remoteControlEnabled {
-            let frame = RemoteControlEngine.shared.waitForNextFrame(
-                targetWidth: w,
-                quality: quality,
-                smartMode: smart,
-                usePng: usePng,
-                afterSeq: lastSeq,
-                timeoutSec: 2.0
-            )
-            if frame.error != nil {
-                break
-            }
-            guard let data = frame.data else {
-                // Check if client closed the TCP connection while screen is static so we release threads & stop capture promptly
-                var peek: UInt8 = 0
-                let r = Darwin.recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT)
-                if r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
-                    break
+        while running && store.settings.remoteControlEnabled && RemoteControlEngine.shared.isStreamGenerationCurrent(myGen) {
+            var shouldBreak = false
+            autoreleasepool {
+                let frame = RemoteControlEngine.shared.waitForNextFrame(
+                    targetWidth: w,
+                    quality: quality,
+                    smartMode: smart,
+                    usePng: usePng,
+                    afterSeq: lastSeq,
+                    streamGen: myGen,
+                    timeoutSec: 2.0
+                )
+                if frame.error != nil {
+                    shouldBreak = true
+                    return
                 }
-                continue
+                guard let data = frame.data else {
+                    var peek: UInt8 = 0
+                    let r = Darwin.recv(fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT)
+                    if r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                        shouldBreak = true
+                    }
+                    return
+                }
+                lastSeq = frame.seq
+                let partHeader = "--\(boundary)\r\nContent-Type: \(frame.mime)\r\nContent-Length: \(data.count)\r\n\r\n"
+                if !sendAll(fd, Data(partHeader.utf8)) || !sendAll(fd, data) || !sendAll(fd, Data("\r\n".utf8)) {
+                    shouldBreak = true
+                }
             }
-            lastSeq = frame.seq
-            let partHeader = "--\(boundary)\r\nContent-Type: \(frame.mime)\r\nContent-Length: \(data.count)\r\n\r\n"
-            if !sendAll(fd, Data(partHeader.utf8)) { break }
-            if !sendAll(fd, data) { break }
-            if !sendAll(fd, Data("\r\n".utf8)) { break }
+            if shouldBreak { break }
         }
     }
 

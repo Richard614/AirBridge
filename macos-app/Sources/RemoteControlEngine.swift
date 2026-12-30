@@ -37,6 +37,8 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     private var latestScreenW: Int = 1920
     private var latestScreenH: Int = 1080
     private var lastFrameEmitAt: Date = .distantPast
+    private var lastSharpCopyAt: Date = .distantPast
+    private var activeStreamGen: UInt64 = 0
     private var sharpTimer: DispatchSourceTimer?
     private var lastViewerAccess: Date = .distantPast
     private var isStartingStream = false
@@ -149,12 +151,35 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
     // MARK: - Hardware Screen Capture (ScreenCaptureKit)
 
+    /// Register a new MJPEG stream viewer and evict any stale previous stream immediately!
+    func beginNewStreamGeneration() -> UInt64 {
+        frameLock.lock()
+        activeStreamGen &+= 1
+        let gen = activeStreamGen
+        frameLock.unlock()
+        frameCond.lock()
+        frameCond.broadcast()
+        frameCond.unlock()
+        return gen
+    }
+
+    func isStreamGenerationCurrent(_ gen: UInt64) -> Bool {
+        frameLock.lock()
+        let ok = (gen == activeStreamGen)
+        frameLock.unlock()
+        return ok
+    }
+
     /// Blocking condition-wait for the next frame (used by persistent low-latency MJPEG push stream!).
-    func waitForNextFrame(targetWidth: Int, quality: Double, smartMode: Bool, usePng: Bool, afterSeq: UInt64, timeoutSec: Double = 2.0) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
+    func waitForNextFrame(targetWidth: Int, quality: Double, smartMode: Bool, usePng: Bool, afterSeq: UInt64, streamGen: UInt64? = nil, timeoutSec: Double = 2.0) -> (data: Data?, mime: String, seq: UInt64, w: Int, h: Int, error: String?) {
         let clampedW = max(960, min(3200, targetWidth))
         let clampedQ = max(0.40, min(0.98, quality))
 
         frameLock.lock()
+        if let g = streamGen, g != activeStreamGen {
+            frameLock.unlock()
+            return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, "superseded")
+        }
         lastViewerAccess = Date()
         let blocked = captureBlockedByError
         let cfgChanged = (currentStreamWidth != clampedW) || (abs(currentQuality - clampedQ) > 0.02) || (currentSmartMode != smartMode) || (currentUsePng != usePng)
@@ -173,6 +198,11 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         frameCond.lock()
         while true {
             frameLock.lock()
+            if let g = streamGen, g != activeStreamGen {
+                frameLock.unlock()
+                frameCond.unlock()
+                return (nil, latestMime, latestSeq, latestScreenW, latestScreenH, "superseded")
+            }
             lastViewerAccess = Date()
             let seq = latestSeq
             let data = latestJpeg
@@ -353,6 +383,9 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     }
 
     func stopCaptureStream() {
+        captureQueue.async { [weak self] in
+            self?.cancelSharpFollowup()
+        }
         streamQueue.async { [weak self] in
             guard let self = self else { return }
             self.frameLock.lock()
@@ -362,6 +395,9 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             self.frameLock.unlock()
 
             active?.stopCapture { _ in }
+            self.frameCond.lock()
+            self.frameCond.broadcast()
+            self.frameCond.unlock()
             DispatchQueue.main.async {
                 self.isCapturing = false
             }
@@ -388,52 +424,59 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
     // MARK: - SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen,
-              CMSampleBufferIsValid(sampleBuffer),
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        // CRITICAL: Drain Obj-C autorelease pool EVERY frame so CIImage / Metal / IOSurface memory NEVER leaks!
+        autoreleasepool {
+            guard type == .screen,
+                  CMSampleBufferIsValid(sampleBuffer),
+                  let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let now = Date()
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            let now = Date()
 
-        frameLock.lock()
-        let sharpQ = currentQuality
-        let motionQ = currentMotionQuality
-        let smart = currentSmartMode
-        let usePng = currentUsePng
-        let dt = now.timeIntervalSince(lastFrameEmitAt)
-        lastFrameEmitAt = now
-        frameLock.unlock()
+            frameLock.lock()
+            let sharpQ = currentQuality
+            let motionQ = currentMotionQuality
+            let smart = currentSmartMode
+            let usePng = currentUsePng
+            let dt = now.timeIntervalSince(lastFrameEmitAt)
+            lastFrameEmitAt = now
+            let shouldSnapshotForFollowup = now.timeIntervalSince(lastSharpCopyAt) >= 0.35
+            if shouldSnapshotForFollowup { lastSharpCopyAt = now }
+            frameLock.unlock()
 
-        // Smart Motion/Still Dual-Stage Encoding:
-        // Fast lightweight JPEG while screen is actively changing -> razor-sharp frame as soon as motion settles (>0.32s)!
-        let isRapidMotion = smart && (dt < 0.30)
-        let chosenQ = isRapidMotion ? motionQ : sharpQ
-        let chosenPng = isRapidMotion ? false : usePng
+            // Smart Motion/Still Dual-Stage Encoding:
+            // Fast lightweight JPEG while screen is actively changing -> razor-sharp frame as soon as motion settles!
+            let isRapidMotion = smart && (dt < 0.30)
+            let chosenQ = isRapidMotion ? motionQ : sharpQ
+            let chosenPng = isRapidMotion ? false : usePng
 
-        guard let encoded = encodePixelBuffer(pixelBuffer, quality: chosenQ, usePng: chosenPng) else { return }
+            guard let encoded = encodePixelBuffer(pixelBuffer, quality: chosenQ, usePng: chosenPng) else { return }
 
-        frameLock.lock()
-        latestJpeg = encoded.data
-        latestMime = encoded.mime
-        latestSeq &+= 1
-        latestIsSharp = !isRapidMotion
-        latestScreenW = width
-        latestScreenH = height
-        lastCaptureError = nil
-        captureBlockedByError = false
-        frameLock.unlock()
+            frameLock.lock()
+            latestJpeg = encoded.data
+            latestMime = encoded.mime
+            latestSeq &+= 1
+            latestIsSharp = !isRapidMotion
+            latestScreenW = width
+            latestScreenH = height
+            lastCaptureError = nil
+            captureBlockedByError = false
+            frameLock.unlock()
 
-        frameCond.lock()
-        frameCond.broadcast()
-        frameCond.unlock()
+            frameCond.lock()
+            frameCond.broadcast()
+            frameCond.unlock()
 
-        // If we sent a fast motion frame, schedule a single deferred sharp keyframe 0.38s later once motion settles!
-        if isRapidMotion {
-            let cgCopy = ciContext.createCGImage(CIImage(cvPixelBuffer: pixelBuffer), from: CGRect(x: 0, y: 0, width: width, height: height))
-            scheduleSharpFollowup(cgImage: cgCopy, quality: sharpQ, usePng: usePng, width: width, height: height)
-        } else {
-            cancelSharpFollowup()
+            // Schedule deferred sharp keyframe WITHOUT churning 20 full CGImage copies per second!
+            if isRapidMotion {
+                if shouldSnapshotForFollowup {
+                    let cgCopy = ciContext.createCGImage(CIImage(cvPixelBuffer: pixelBuffer), from: CGRect(x: 0, y: 0, width: width, height: height))
+                    scheduleSharpFollowup(cgImage: cgCopy, quality: sharpQ, usePng: usePng, width: width, height: height)
+                }
+            } else {
+                cancelSharpFollowup()
+            }
         }
     }
 
@@ -446,37 +489,39 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         cancelSharpFollowup()
         guard let cg = cgImage else { return }
         let t = DispatchSource.makeTimerSource(queue: captureQueue)
-        t.schedule(deadline: .now() + 0.38)
+        t.schedule(deadline: .now() + 0.42)
         t.setEventHandler { [weak self] in
-            guard let self = self else { return }
-            self.sharpTimer = nil
-            let ci = CIImage(cgImage: cg)
-            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-            var data: Data? = nil
-            var mime = "image/jpeg"
-            if usePng, let png = self.ciContext.pngRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: [:]) {
-                data = png
-                mime = "image/png"
-            } else {
-                let opts: [CIImageRepresentationOption: Any] = [
-                    kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
-                ]
-                data = self.ciContext.jpegRepresentation(of: ci, colorSpace: cs, options: opts)
+            autoreleasepool {
+                guard let self = self else { return }
+                self.sharpTimer = nil
+                let ci = CIImage(cgImage: cg)
+                let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                var data: Data? = nil
+                var mime = "image/jpeg"
+                if usePng, let png = self.ciContext.pngRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: [:]) {
+                    data = png
+                    mime = "image/png"
+                } else {
+                    let opts: [CIImageRepresentationOption: Any] = [
+                        kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
+                    ]
+                    data = self.ciContext.jpegRepresentation(of: ci, colorSpace: cs, options: opts)
+                }
+                guard let finalData = data else { return }
+                self.frameLock.lock()
+                if !self.latestIsSharp {
+                    self.latestJpeg = finalData
+                    self.latestMime = mime
+                    self.latestSeq &+= 1
+                    self.latestIsSharp = true
+                    self.latestScreenW = width
+                    self.latestScreenH = height
+                }
+                self.frameLock.unlock()
+                self.frameCond.lock()
+                self.frameCond.broadcast()
+                self.frameCond.unlock()
             }
-            guard let finalData = data else { return }
-            self.frameLock.lock()
-            if !self.latestIsSharp {
-                self.latestJpeg = finalData
-                self.latestMime = mime
-                self.latestSeq &+= 1
-                self.latestIsSharp = true
-                self.latestScreenW = width
-                self.latestScreenH = height
-            }
-            self.frameLock.unlock()
-            self.frameCond.lock()
-            self.frameCond.broadcast()
-            self.frameCond.unlock()
         }
         t.resume()
         sharpTimer = t
