@@ -1,9 +1,15 @@
-name: Build AirBridge (Android APK + Windows EXE + macOS DMG)
+name: Build AirBridge (Android APK + Windows EXE)
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      build_macos:
+        description: '同时尝试构建 macOS DMG（需账号支持 macOS Runner）'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -16,7 +22,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -46,7 +52,7 @@ jobs:
           else
             gh release create latest AirBridge-latest.apk \
               --title "AirBridge 灵犀隔空 最新版" \
-              --notes "直接下载对应平台安装包即可：\n- Android 手机：AirBridge-latest.apk\n- Windows 10/11：AirBridge-Windows.exe（免安装绿色单文件，双击即用）\n- macOS (Apple Silicon)：AirBridge-macOS.dmg（双击拖入 Applications 即可）"
+              --notes "直接下载对应平台安装包即可：\n- Android 手机：AirBridge-latest.apk\n- Windows 10/11：AirBridge-Windows.exe（免安装绿色单文件，双击即用）\n- macOS (Apple Silicon)：本机运行 macos-app/build_mac_app.sh 12 秒原生编译"
           fi
 
   build-windows-exe:
@@ -78,6 +84,7 @@ jobs:
           gh release upload latest windows-app/publish/AirBridge-Windows.exe --clobber
 
   build-macos-dmg:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_macos == true }}
     runs-on: macos-latest
     needs: build-windows-exe
     continue-on-error: true
