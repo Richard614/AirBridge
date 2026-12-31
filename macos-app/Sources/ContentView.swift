@@ -1288,16 +1288,23 @@ struct ContentView: View {
         }
     }
 
+    private static let cpuQrContext = CIContext(options: [.useSoftwareRenderer: true])
+    private static var qrImageCache: [String: NSImage] = [:]
+
     private func generateQrImage(from string: String) -> NSImage? {
+        if let cached = Self.qrImageCache[string] {
+            return cached
+        }
         guard let data = string.data(using: .utf8),
               let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(data, forKey: "inputMessage")
         filter.setValue("M", forKey: "inputCorrectionLevel")
         guard let ciImg = filter.outputImage else { return nil }
         let scaled = ciImg.transformed(by: CGAffineTransform(scaleX: 8, y: 8))
-        let rep = NSCIImageRep(ciImage: scaled)
-        let nsImg = NSImage(size: rep.size)
-        nsImg.addRepresentation(rep)
+        guard let cg = Self.cpuQrContext.createCGImage(scaled, from: scaled.extent) else { return nil }
+        let nsImg = NSImage(cgImage: cg, size: NSSize(width: scaled.extent.width, height: scaled.extent.height))
+        if Self.qrImageCache.count > 16 { Self.qrImageCache.removeAll() }
+        Self.qrImageCache[string] = nsImg
         return nsImg
     }
 }

@@ -302,8 +302,14 @@ final class AppStore: ObservableObject {
     func pruneStalePeers(olderThan seconds: TimeInterval = 45) {
         let cutoff = Date().addingTimeInterval(-seconds)
         DispatchQueue.main.async {
-            self.nearbyPeers.removeAll { peer in
+            // Only mutate @Published nearbyPeers if a peer is actually stale so SwiftUI never redraws needlessly every 5s!
+            let hasStale = self.nearbyPeers.contains { peer in
                 peer.lastSeenAt < cutoff && !self.onlinePeerIds.contains(peer.id)
+            }
+            if hasStale {
+                self.nearbyPeers.removeAll { peer in
+                    peer.lastSeenAt < cutoff && !self.onlinePeerIds.contains(peer.id)
+                }
             }
         }
     }

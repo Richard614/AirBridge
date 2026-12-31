@@ -1,10 +1,11 @@
 import Foundation
 import AppKit
 import CoreGraphics
-import CoreImage
 import CoreMedia
 import CoreVideo
+import ImageIO
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import IOKit.pwr_mgt
 
 final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCStreamDelegate {
@@ -20,7 +21,6 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
 
     private let captureQueue = DispatchQueue(label: "com.airbridge.mac.capture", qos: .userInitiated)
     private let streamQueue = DispatchQueue(label: "com.airbridge.mac.stream.lifecycle", qos: .userInitiated)
-    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let frameLock = NSLock()
     private let frameCond = NSCondition()
 
@@ -246,21 +246,54 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         frameCond.unlock()
     }
 
-    private func encodePixelBuffer(_ pixelBuffer: CVPixelBuffer, quality: Double, usePng: Bool) -> (data: Data, mime: String)? {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+    /// Pure CPU/ImageIO pixel-buffer -> CGImage copy (100% zero Metal / zero CIContext / zero GPU deadlock!).
+    private func makeCGImageCopy(from pixelBuffer: CVPixelBuffer) -> CGImage? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard width > 0, height > 0, bytesPerRow >= width * 4 else { return nil }
+
+        // Copy raw BGRA bytes into an owned Data so CGImage is 100% detached from ScreenCaptureKit's IOSurface pool!
+        let byteCount = bytesPerRow * height
+        let copied = Data(bytes: base, count: byteCount)
+        guard let provider = CGDataProvider(data: copied as CFData) else { return nil }
+
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        )
+    }
+
+    /// Encode CGImage to JPEG/PNG via Apple ImageIO (pure hardware/CPU codec, zero Metal shader cache!).
+    private func encodeCGImage(_ cgImage: CGImage, quality: Double, usePng: Bool) -> (data: Data, mime: String)? {
+        let out = NSMutableData()
+        let utType = (usePng ? UTType.png.identifier : UTType.jpeg.identifier) as CFString
+        guard let dest = CGImageDestinationCreateWithData(out, utType, 1, nil) else { return nil }
         if usePng {
-            if let png = ciContext.pngRepresentation(of: ciImage, format: .RGBA8, colorSpace: colorSpace, options: [:]) {
-                return (png, "image/png")
-            }
+            CGImageDestinationAddImage(dest, cgImage, nil)
+        } else {
+            let opts: [CFString: Any] = [
+                kCGImageDestinationLossyCompressionQuality: quality
+            ]
+            CGImageDestinationAddImage(dest, cgImage, opts as CFDictionary)
         }
-        let opts: [CIImageRepresentationOption: Any] = [
-            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
-        ]
-        if let jpg = ciContext.jpegRepresentation(of: ciImage, colorSpace: colorSpace, options: opts) {
-            return (jpg, "image/jpeg")
-        }
-        return nil
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return (out as Data, usePng ? "image/png" : "image/jpeg")
     }
 
     func switchDisplay(index: Int) {
@@ -291,8 +324,11 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             self.stream = nil
             self.frameLock.unlock()
 
+            // Wait strictly for any previous SCStream to stop BEFORE creating a new one so macOS WindowServer never overlaps two streams!
             if let old = oldStream {
-                old.stopCapture { _ in }
+                let stopSem = DispatchSemaphore(value: 0)
+                old.stopCapture { _ in stopSem.signal() }
+                _ = stopSem.wait(timeout: .now() + 2.0)
             }
 
             SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
@@ -445,13 +481,13 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             if shouldSnapshotForFollowup { lastSharpCopyAt = now }
             frameLock.unlock()
 
-            // Smart Motion/Still Dual-Stage Encoding:
-            // Fast lightweight JPEG while screen is actively changing -> razor-sharp frame as soon as motion settles!
+            // Smart Motion/Still Dual-Stage Encoding (100% ImageIO, ZERO Metal!):
             let isRapidMotion = smart && (dt < 0.30)
             let chosenQ = isRapidMotion ? motionQ : sharpQ
             let chosenPng = isRapidMotion ? false : usePng
 
-            guard let encoded = encodePixelBuffer(pixelBuffer, quality: chosenQ, usePng: chosenPng) else { return }
+            guard let cgImg = makeCGImageCopy(from: pixelBuffer),
+                  let encoded = encodeCGImage(cgImg, quality: chosenQ, usePng: chosenPng) else { return }
 
             frameLock.lock()
             latestJpeg = encoded.data
@@ -468,11 +504,10 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             frameCond.broadcast()
             frameCond.unlock()
 
-            // Schedule deferred sharp keyframe WITHOUT churning 20 full CGImage copies per second!
+            // Schedule deferred sharp keyframe using the already-detached CGImage (zero extra GPU work!)
             if isRapidMotion {
                 if shouldSnapshotForFollowup {
-                    let cgCopy = ciContext.createCGImage(CIImage(cvPixelBuffer: pixelBuffer), from: CGRect(x: 0, y: 0, width: width, height: height))
-                    scheduleSharpFollowup(cgImage: cgCopy, quality: sharpQ, usePng: usePng, width: width, height: height)
+                    scheduleSharpFollowup(cgImage: cgImg, quality: sharpQ, usePng: usePng, width: width, height: height)
                 }
             } else {
                 cancelSharpFollowup()
@@ -494,24 +529,11 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
             autoreleasepool {
                 guard let self = self else { return }
                 self.sharpTimer = nil
-                let ci = CIImage(cgImage: cg)
-                let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-                var data: Data? = nil
-                var mime = "image/jpeg"
-                if usePng, let png = self.ciContext.pngRepresentation(of: ci, format: .RGBA8, colorSpace: cs, options: [:]) {
-                    data = png
-                    mime = "image/png"
-                } else {
-                    let opts: [CIImageRepresentationOption: Any] = [
-                        kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: quality
-                    ]
-                    data = self.ciContext.jpegRepresentation(of: ci, colorSpace: cs, options: opts)
-                }
-                guard let finalData = data else { return }
+                guard let encoded = self.encodeCGImage(cg, quality: quality, usePng: usePng) else { return }
                 self.frameLock.lock()
                 if !self.latestIsSharp {
-                    self.latestJpeg = finalData
-                    self.latestMime = mime
+                    self.latestJpeg = encoded.data
+                    self.latestMime = encoded.mime
                     self.latestSeq &+= 1
                     self.latestIsSharp = true
                     self.latestScreenW = width
@@ -532,7 +554,10 @@ final class RemoteControlEngine: NSObject, ObservableObject, SCStreamOutput, SCS
         self.stream = nil
         self.isStartingStream = false
         self.lastCaptureError = "屏幕捕获已中断：\(error.localizedDescription)"
-        frameLock.unlock()
+        self.frameLock.unlock()
+        frameCond.lock()
+        frameCond.broadcast()
+        frameCond.unlock()
         DispatchQueue.main.async { self.isCapturing = false }
     }
 

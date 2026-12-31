@@ -21,6 +21,7 @@ swiftc \
   -framework SwiftUI \
   -framework AppKit \
   -framework CoreImage \
+  -framework ImageIO \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework ScreenCaptureKit \
