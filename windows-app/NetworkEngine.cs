@@ -241,6 +241,19 @@ public class NetworkEngine
             }
             return null;
         }
+
+        public bool IsSameOriginOrNonBrowser()
+        {
+            if (!Headers.TryGetValue("origin", out var originRaw) || string.IsNullOrWhiteSpace(originRaw))
+                return true;
+            if (!Headers.TryGetValue("host", out var hostRaw) || string.IsNullOrWhiteSpace(hostRaw))
+                return false;
+            var originHost = originRaw.Trim().ToLowerInvariant()
+                .Replace("https://", "")
+                .Replace("http://", "")
+                .Split('/')[0];
+            return originHost == hostRaw.Trim().ToLowerInvariant();
+        }
     }
 
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
@@ -258,7 +271,13 @@ public class NetworkEngine
 
                 if (req.Method == "OPTIONS")
                 {
-                    await SendResponseAsync(stream, 204, "No Content", "text/plain", Array.Empty<byte>());
+                    await SendResponseAsync(stream, 403, "Forbidden", "text/plain", Array.Empty<byte>());
+                    return;
+                }
+
+                if (req.Method == "POST" && !req.IsSameOriginOrNonBrowser())
+                {
+                    await SendJsonAsync(stream, 403, "{\"ok\":false,\"error\":\"已拦截跨站请求\"}");
                     return;
                 }
 
@@ -405,11 +424,10 @@ public class NetworkEngine
             return;
         }
 
-        HandleIncomingTextSideEffects(text, sender);
-
         var peerId = $"android_{remoteIp}";
         var (contacts, _, _) = _store.Snapshot();
         var existing = contacts.FirstOrDefault(c => c.Id == peerId || c.LastIp == remoteIp);
+        HandleIncomingTextSideEffects(text, existing?.Name ?? sender, allowAutoOpen: existing != null || IsTailscaleIp(remoteIp));
 
         var item = new WinTransferItem
         {
@@ -484,7 +502,7 @@ public class NetworkEngine
             return;
         }
 
-        var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n";
         await stream.WriteAsync(Encoding.UTF8.GetBytes(head), ct);
         var hello = $"data: {{\"type\":\"connected\",\"contactId\":\"{AppStore.EscapeJson(peer.Id)}\",\"isTrusted\":{(peer.IsTrusted ? "true" : "false")}}}\n\n";
         await stream.WriteAsync(Encoding.UTF8.GetBytes(hello), ct);
@@ -615,7 +633,7 @@ public class NetworkEngine
             return;
         }
 
-        HandleIncomingTextSideEffects(text, peer.Name);
+        HandleIncomingTextSideEffects(text, peer.Name, allowAutoOpen: peer.IsTrusted || IsTailscaleIp(remoteIp));
 
         var item = new WinTransferItem
         {
@@ -696,7 +714,7 @@ public class NetworkEngine
         sb.Append($"Content-Length: {contentLen}\r\n");
         sb.Append("Accept-Ranges: bytes\r\n");
         sb.Append($"Content-Disposition: {disp}; filename*=UTF-8''{encName}\r\n");
-        sb.Append("Access-Control-Allow-Origin: *\r\n");
+        sb.Append("X-Content-Type-Options: nosniff\r\n");
         sb.Append("Connection: close\r\n\r\n");
 
         await stream.WriteAsync(Encoding.UTF8.GetBytes(sb.ToString()), ct);
@@ -715,7 +733,14 @@ public class NetworkEngine
         await stream.FlushAsync(ct);
     }
 
-    private void HandleIncomingTextSideEffects(string text, string sender)
+    private static bool IsTailscaleIp(string ip)
+    {
+        if (string.IsNullOrWhiteSpace(ip)) return false;
+        var parts = ip.Split('.');
+        return parts.Length == 4 && int.TryParse(parts[0], out var a) && int.TryParse(parts[1], out var b) && a == 100 && b >= 64 && b <= 127;
+    }
+
+    private void HandleIncomingTextSideEffects(string text, string sender, bool allowAutoOpen)
     {
         if (_store.Settings.AutoCopyText)
             OnCopyToClipboard?.Invoke(text);
@@ -723,12 +748,19 @@ public class NetworkEngine
         var url = ExtractFirstUrl(text);
         if (_store.Settings.AutoOpenUrls && url != null)
         {
-            try
+            if (allowAutoOpen)
             {
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                try
+                {
+                    Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+                }
+                catch { }
+                OnNotification?.Invoke("灵犀隔空 · 已自动打开网页", $"{sender}: {url}");
             }
-            catch { }
-            OnNotification?.Invoke("灵犀隔空 · 已自动打开网页", $"{sender}: {url}");
+            else
+            {
+                OnNotification?.Invoke("灵犀隔空 · 收到未登记设备的链接", $"{sender} 发来链接（已存入记录，请确认后点击打开）");
+            }
         }
         else
         {
@@ -914,9 +946,8 @@ public class NetworkEngine
         sb.Append($"Content-Length: {body.Length}\r\n");
         if (extraHeaders == null || !extraHeaders.ContainsKey("Cache-Control"))
             sb.Append("Cache-Control: no-store\r\n");
-        sb.Append("Access-Control-Allow-Origin: *\r\n");
-        sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
-        sb.Append("Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-File-Name, X-Mime-Type, Authorization\r\n");
+        sb.Append("X-Content-Type-Options: nosniff\r\n");
+        sb.Append("X-Frame-Options: DENY\r\n");
         if (extraHeaders != null)
         {
             foreach (var kv in extraHeaders)
@@ -946,9 +977,9 @@ public class NetworkEngine
 
     private static string UniqueFilePath(string dir, string rawName)
     {
-        var safe = Path.GetFileName(rawName);
+        var safe = Path.GetFileName(rawName ?? "").Replace("..", "_").Replace("\"", "_");
         foreach (var c in Path.GetInvalidFileNameChars()) safe = safe.Replace(c, '_');
-        if (string.IsNullOrWhiteSpace(safe)) safe = $"file_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
+        if (string.IsNullOrWhiteSpace(safe) || safe == "." || safe == "..") safe = $"file_{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}";
         var path = Path.Combine(dir, safe);
         if (!File.Exists(path)) return path;
         var stem = Path.GetFileNameWithoutExtension(safe);

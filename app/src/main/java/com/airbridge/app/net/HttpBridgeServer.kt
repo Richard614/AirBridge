@@ -139,6 +139,18 @@ class HttpBridgeServer(
             }
             return null
         }
+
+        fun isSameOriginOrNonBrowser(): Boolean {
+            val originRaw = headers["origin"]?.trim() ?: return true
+            if (originRaw.isEmpty()) return true
+            val hostRaw = headers["host"]?.trim()?.lowercase(Locale.US) ?: return false
+            if (hostRaw.isEmpty()) return false
+            val originHost = originRaw.lowercase(Locale.US)
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore('/')
+            return originHost == hostRaw
+        }
     }
 
     private suspend fun routeRequest(
@@ -148,7 +160,12 @@ class HttpBridgeServer(
         output: OutputStream
     ) {
         if (req.method == "OPTIONS") {
-            writeResponse(output, 204, "No Content", "text/plain", ByteArray(0))
+            writeResponse(output, 403, "Forbidden", "text/plain", ByteArray(0))
+            return
+        }
+
+        if (req.method == "POST" && !req.isSameOriginOrNonBrowser()) {
+            writeError(output, 403, "已拦截跨站请求")
             return
         }
 
@@ -384,7 +401,7 @@ class HttpBridgeServer(
             append("Content-Type: text/event-stream; charset=utf-8\r\n")
             append("Cache-Control: no-cache\r\n")
             append("Connection: keep-alive\r\n")
-            append("Access-Control-Allow-Origin: *\r\n\r\n")
+            append("X-Content-Type-Options: nosniff\r\n\r\n")
         }
         output.write(header.toByteArray(Charsets.UTF_8))
         val hello = JSONObject()
@@ -761,7 +778,7 @@ class HttpBridgeServer(
                 append("Accept-Ranges: bytes\r\n")
             }
             append("Content-Disposition: $dispositionType; filename*=UTF-8''$encodedName\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
             append("Connection: close\r\n\r\n")
         }
         output.write(headers.toByteArray(Charsets.UTF_8))
@@ -940,9 +957,8 @@ class HttpBridgeServer(
         sb.append("Content-Type: $contentType\r\n")
         sb.append("Content-Length: ${body.size}\r\n")
         sb.append("Cache-Control: no-store\r\n")
-        sb.append("Access-Control-Allow-Origin: *\r\n")
-        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
-        sb.append("Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-File-Name, X-Mime-Type, Authorization\r\n")
+        sb.append("X-Content-Type-Options: nosniff\r\n")
+        sb.append("X-Frame-Options: DENY\r\n")
         extraHeaders.forEach { (k, v) -> sb.append("$k: $v\r\n") }
         sb.append("Connection: close\r\n\r\n")
         output.write(sb.toString().toByteArray(Charsets.UTF_8))

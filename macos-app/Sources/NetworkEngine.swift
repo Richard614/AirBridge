@@ -387,7 +387,6 @@ final class NetworkEngine: NSObject {
 
         func extractRemoteToken() -> String? {
             if let t = headers["x-remote-token"], !t.isEmpty { return t }
-            if let t = query["rtoken"], !t.isEmpty { return t }
             if let cookie = headers["cookie"] {
                 for part in cookie.split(separator: ";") {
                     let kv = part.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
@@ -405,8 +404,29 @@ final class NetworkEngine: NSObject {
             return false
         }
 
+        /// Only trust CF-Connecting-IP when connection actually arrived from local tunnel daemon (127.0.0.1 / ::1)!
         func clientKey(fallbackIp: String) -> String {
-            headers["cf-connecting-ip"] ?? headers["x-forwarded-for"]?.split(separator: ",").first.map(String.init) ?? fallbackIp
+            if fallbackIp == "127.0.0.1" || fallbackIp == "::1" {
+                if let cfIp = headers["cf-connecting-ip"]?.trimmingCharacters(in: .whitespaces), !cfIp.isEmpty {
+                    return cfIp
+                }
+            }
+            return fallbackIp
+        }
+
+        /// Reject cross-site browser CSRF requests (when Origin header is present and does not match Host).
+        func isSameOriginOrNonBrowser() -> Bool {
+            guard let originRaw = headers["origin"]?.trimmingCharacters(in: .whitespaces), !originRaw.isEmpty else {
+                return true
+            }
+            guard let hostRaw = headers["host"]?.trimmingCharacters(in: .whitespaces).lowercased(), !hostRaw.isEmpty else {
+                return false
+            }
+            let originHostPort = originRaw.lowercased()
+                .replacingOccurrences(of: "https://", with: "")
+                .replacingOccurrences(of: "http://", with: "")
+                .split(separator: "/").first.map(String.init) ?? ""
+            return originHostPort == hostRaw
         }
     }
 
@@ -431,7 +451,12 @@ final class NetworkEngine: NSObject {
             guard let req = readHttpHeader(fd) else { return }
 
             if req.method == "OPTIONS" {
-                sendResponse(fd, status: 204, reason: "No Content", contentType: "text/plain", body: Data())
+                sendResponse(fd, status: 403, reason: "Forbidden", contentType: "text/plain", body: Data())
+                return
+            }
+
+            if (req.method == "POST" || req.path.hasPrefix("/api/remote/")) && !req.isSameOriginOrNonBrowser() {
+                sendJson(fd, 403, "{\"ok\":false,\"error\":\"已拦截跨站请求\"}")
                 return
             }
 
@@ -481,7 +506,7 @@ final class NetworkEngine: NSObject {
 
         case ("POST", "/api/remote/logout"):
             store.revokeRemoteToken(req.extractRemoteToken())
-            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Set-Cookie": "ab_rtoken=; Path=/; Max-Age=0; SameSite=Lax"])
+            sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true}".utf8), extraHeaders: ["Set-Cookie": "ab_rtoken=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"])
 
         case ("GET", "/api/remote/info"):
             guard requireRemoteAuth(fd, req: req) else { return }
@@ -508,11 +533,13 @@ final class NetworkEngine: NSObject {
             let json = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\",\"url\":\"\(AppStore.escapeJson(store.bestUrl))\"}"
             sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(json.utf8))
 
-        // Direct Android v1.1 -> Mac endpoints (zero-QR!)
+        // Direct Android -> Mac endpoints (LAN & private Tailscale only; external internet/public IPv6 requires PIN!)
         case ("POST", "/receive/file"):
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleDirectAndroidFile(fd, req: req, remoteIp: remoteIp)
 
         case ("POST", "/receive/text"):
+            guard requireExternalPinIfNeeded(fd, req: req, remoteIp: remoteIp) else { return }
             handleDirectAndroidText(fd, req: req, remoteIp: remoteIp)
 
         // Zero-QR Web Hub endpoints (for iPhone & Android browsers! Protected by PIN when accessed over 5G external tunnel or public IPv6)
@@ -589,8 +616,8 @@ final class NetworkEngine: NSObject {
         if let tok = res.token {
             let enc = tok.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? tok
             let secFlag = req.isExternalTunnel ? "; Secure" : ""
-            let cookie = "ab_rtoken=\(enc); Path=/; Max-Age=2592000; SameSite=Lax\(secFlag)"
-            let body = "{\"ok\":true,\"token\":\"\(AppStore.escapeJson(tok))\",\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\"}"
+            let cookie = "ab_rtoken=\(enc); Path=/; Max-Age=2592000; HttpOnly; SameSite=Strict\(secFlag)"
+            let body = "{\"ok\":true,\"deviceName\":\"\(AppStore.escapeJson(store.settings.deviceName))\"}"
             notifyUser(title: "灵犀远控 · 新设备已连入", body: "远程控制会话已通过 PIN 码验证（来源：\(clientKey)）")
             sendResponse(fd, status: 200, reason: "OK", contentType: "application/json; charset=utf-8", body: Data(body.utf8), extraHeaders: ["Set-Cookie": cookie])
         } else {
@@ -651,7 +678,6 @@ final class NetworkEngine: NSObject {
             "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
             "Pragma: no-cache\r\n" +
             "X-Accel-Buffering: no\r\n" +
-            "Access-Control-Allow-Origin: *\r\n" +
             "Connection: close\r\n\r\n"
         guard sendAll(fd, Data(head.utf8)) else { return }
 
@@ -758,10 +784,10 @@ final class NetworkEngine: NSObject {
             return
         }
 
-        handleIncomingTextSideEffects(text: text, sender: sender)
-
         let peerId = "android_\(remoteIp)"
         let existingContact = store.contacts.first { $0.id == peerId || $0.lastIp == remoteIp }
+        let allowAutoOpen = (existingContact != nil) || Self.isTailscaleIp(remoteIp) || store.isValidRemoteToken(req.extractRemoteToken())
+        handleIncomingTextSideEffects(text: text, sender: existingContact?.name ?? sender, allowAutoOpen: allowAutoOpen)
         let item = MacTransferItem(
             id: UUID().uuidString,
             direction: .incoming,
@@ -835,7 +861,7 @@ final class NetworkEngine: NSObject {
             sendJson(fd, 401, "{\"ok\":false,\"error\":\"会话失效\"}")
             return
         }
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Content-Type-Options: nosniff\r\n\r\n"
         guard sendAll(fd, Data(head.utf8)) else { return }
 
         let hello = "data: {\"type\":\"connected\",\"contactId\":\"\(AppStore.escapeJson(peer.id))\",\"isTrusted\":\(peer.isTrusted ? "true" : "false")}\n\n"
@@ -933,7 +959,8 @@ final class NetworkEngine: NSObject {
             return
         }
 
-        handleIncomingTextSideEffects(text: text, sender: peer.name)
+        let allowAutoOpen = peer.isTrusted || Self.isTailscaleIp(remoteIp) || store.isValidRemoteToken(req.extractRemoteToken())
+        handleIncomingTextSideEffects(text: text, sender: peer.name, allowAutoOpen: allowAutoOpen)
 
         let item = MacTransferItem(
             id: UUID().uuidString,
@@ -1007,7 +1034,7 @@ final class NetworkEngine: NSObject {
         header += "Content-Length: \(contentLen)\r\n"
         header += "Accept-Ranges: bytes\r\n"
         header += "Content-Disposition: \(disp); filename*=UTF-8''\(encName)\r\n"
-        header += "Access-Control-Allow-Origin: *\r\n"
+        header += "X-Content-Type-Options: nosniff\r\n"
         header += "Connection: close\r\n\r\n"
 
         guard sendAll(fd, Data(header.utf8)) else { return }
@@ -1139,7 +1166,7 @@ final class NetworkEngine: NSObject {
 
     // MARK: - Mac Side Effects (Clipboard + Auto-Open Webpage + Native Notification!)
 
-    private func handleIncomingTextSideEffects(text: String, sender: String) {
+    private func handleIncomingTextSideEffects(text: String, sender: String, allowAutoOpen: Bool) {
         let s = store.settings
         if s.autoCopyText {
             DispatchQueue.main.async {
@@ -1149,10 +1176,14 @@ final class NetworkEngine: NSObject {
         }
 
         if s.autoOpenUrls, let url = Self.extractFirstUrl(from: text) {
-            DispatchQueue.main.async {
-                NSWorkspace.shared.open(url)
+            if allowAutoOpen {
+                DispatchQueue.main.async {
+                    NSWorkspace.shared.open(url)
+                }
+                notifyUser(title: "灵犀隔空 · 已自动打开网页", body: "\(sender): \(url.absoluteString.prefix(70))")
+            } else {
+                notifyUser(title: "灵犀隔空 · 收到未登记设备的链接", body: "\(sender) 发来链接（已存入记录，请确认后点击打开）")
             }
-            notifyUser(title: "灵犀隔空 · 已自动打开网页", body: "\(sender): \(url.absoluteString.prefix(70))")
         } else {
             notifyUser(title: "灵犀隔空 · 已复制到剪贴板", body: "\(sender): \(text.prefix(70))")
         }
@@ -1160,11 +1191,17 @@ final class NetworkEngine: NSObject {
 
     func notifyUser(title: String, body: String) {
         guard store.settings.showNotifications else { return }
-        let safeTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
-        let safeBody = body.replacingOccurrences(of: "\"", with: "\\\"")
+        // Parameterized argv passing to osascript — 100% immune to AppleScript string/command injection!
+        let cleanTitle = String(title.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ").prefix(120))
+        let cleanBody = String(body.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " ").prefix(240))
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        p.arguments = ["-e", "display notification \"\(safeBody)\" with title \"\(safeTitle)\""]
+        p.arguments = [
+            "-e", "on run argv",
+            "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+            "-e", "end run",
+            "--", cleanBody, cleanTitle
+        ]
         try? p.run()
     }
 
@@ -1345,9 +1382,8 @@ final class NetworkEngine: NSObject {
         if extraHeaders["Cache-Control"] == nil {
             head += "Cache-Control: no-store\r\n"
         }
-        head += "Access-Control-Allow-Origin: *\r\n"
-        head += "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        head += "Access-Control-Allow-Headers: Content-Type, X-Contact-Token, X-Remote-Token, X-File-Name, X-Mime-Type, Authorization\r\n"
+        head += "X-Content-Type-Options: nosniff\r\n"
+        head += "X-Frame-Options: DENY\r\n"
         for (k, v) in extraHeaders {
             head += "\(k): \(v)\r\n"
         }

@@ -29,6 +29,8 @@ final class AppStore: ObservableObject {
     private var sseCallbacks: [UUID: (String, String) -> Void] = [:]
     private var remoteSessionTokens: Set<String> = []
     private var pinAttemptsByIp: [String: (count: Int, lockUntil: Date?)] = [:]
+    private var globalPinFailures: Int = 0
+    private var globalPinLockUntil: Date? = nil
 
     var remoteLanUrl: String {
         "\(bestUrl)/remote"
@@ -88,6 +90,7 @@ final class AppStore: ObservableObject {
         self.bonjourHost = rawHost.hasSuffix(".local") ? rawHost : "\(rawHost).local"
 
         loadFromDisk()
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFileUrl.path)
         if settings.keepMacAwake {
             RemoteControlEngine.shared.setKeepAwake(true)
         }
@@ -95,16 +98,39 @@ final class AppStore: ObservableObject {
 
     // MARK: - Remote Control PIN & Session Security
 
+    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8)
+        let bb = Array(b.utf8)
+        var diff: UInt8 = ab.count == bb.count ? 0 : 1
+        let maxLen = max(ab.count, bb.count)
+        for i in 0..<maxLen {
+            let x = i < ab.count ? ab[i] : 0
+            let y = i < bb.count ? bb[i] : 0
+            diff |= (x ^ y)
+        }
+        return diff == 0
+    }
+
     func verifyRemotePin(_ inputPin: String, clientIp: String) -> (token: String?, error: String?) {
         queue.sync {
             let now = Date()
+            if let gUntil = globalPinLockUntil, gUntil > now {
+                let secs = Int(gUntil.timeIntervalSince(now).rounded(.up))
+                return (nil, "全局安全锁定中，请 \(secs) 秒后再试")
+            }
             if let rec = pinAttemptsByIp[clientIp], let until = rec.lockUntil, until > now {
                 let secs = Int(until.timeIntervalSince(now).rounded(.up))
                 return (nil, "错误次数过多，请 \(secs) 秒后再试")
             }
             let expected = settings.remotePin.trimmingCharacters(in: .whitespacesAndNewlines)
             let actual = inputPin.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !expected.isEmpty, actual == expected else {
+            guard !expected.isEmpty, Self.constantTimeEquals(actual, expected) else {
+                globalPinFailures += 1
+                if globalPinFailures >= 15 {
+                    globalPinLockUntil = now.addingTimeInterval(300)
+                    globalPinFailures = 0
+                    return (nil, "累计错误次数过多，已触发 5 分钟全局安全锁定")
+                }
                 var rec = pinAttemptsByIp[clientIp] ?? (0, nil)
                 rec.count += 1
                 if rec.count >= 5 {
@@ -117,6 +143,8 @@ final class AppStore: ObservableObject {
                 return (nil, "PIN 码不正确（还可尝试 \(5 - rec.count) 次）")
             }
             pinAttemptsByIp.removeValue(forKey: clientIp)
+            globalPinFailures = 0
+            globalPinLockUntil = nil
             let tok = Self.randomToken()
             remoteSessionTokens.insert(tok)
             return (tok, nil)
@@ -578,6 +606,7 @@ final class AppStore: ObservableObject {
         let state = PersistedMacState(settings: settings, contacts: contacts, transfers: transfers)
         if let data = try? JSONEncoder().encode(state) {
             try? data.write(to: stateFileUrl, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFileUrl.path)
         }
     }
 

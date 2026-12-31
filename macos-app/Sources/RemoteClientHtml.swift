@@ -367,7 +367,6 @@ enum RemoteClientHtml {
     const params = new URLSearchParams(location.search);
     const nextPath = params.get('next') || '';
 
-    let rToken = localStorage.getItem('ab_remote_tok') || '';
     let mode = 'screen'; // 'screen' | 'trackpad' | 'panel'
     let isExternal = false;
     let isTailscale = false;
@@ -408,13 +407,14 @@ enum RemoteClientHtml {
     }
 
     function authHeaders(extra) {
-      return Object.assign({ 'Content-Type': 'application/json' }, rToken ? { 'X-Remote-Token': rToken } : {}, extra || {});
+      return Object.assign({ 'Content-Type': 'application/json' }, extra || {});
     }
 
     async function sendCmd(payload, showFeedback) {
       try {
         const res = await fetch('/api/remote/input', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: authHeaders(),
           body: JSON.stringify(payload)
         });
@@ -460,7 +460,8 @@ enum RemoteClientHtml {
 
     async function boot() {
       try {
-        const res = await fetch('/api/remote/ping', { headers: rToken ? { 'X-Remote-Token': rToken } : {} });
+        localStorage.removeItem('ab_remote_tok');
+        const res = await fetch('/api/remote/ping', { credentials: 'same-origin' });
         const d = await res.json();
         if (!d.ok) return showLock('无法连接 Mac 服务');
         isExternal = !!d.isExternal;
@@ -489,13 +490,12 @@ enum RemoteClientHtml {
       try {
         const res = await fetch('/api/remote/auth', {
           method: 'POST',
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ pin })
         });
         const d = await res.json();
-        if (res.ok && d.ok && d.token) {
-          rToken = d.token;
-          localStorage.setItem('ab_remote_tok', rToken);
+        if (res.ok && d.ok) {
           $('pinInput').value = '';
           $('macTitle').textContent = d.deviceName || 'Mac mini';
           if (nextPath && nextPath.startsWith('/')) { location.replace(nextPath); return; }
@@ -512,7 +512,7 @@ enum RemoteClientHtml {
 
     async function refreshInfo() {
       try {
-        const res = await fetch('/api/remote/info', { headers: authHeaders() });
+        const res = await fetch('/api/remote/info', { credentials: 'same-origin', headers: authHeaders() });
         if (res.status === 401) { showLock('验证已失效，请重新输入密码'); return; }
         const d = await res.json();
         if (!d.ok) return;
@@ -548,7 +548,8 @@ enum RemoteClientHtml {
       streaming = true;
       const q = QUALITIES[qIdx];
       const img = $('screenImg');
-      const url = `/api/remote/stream?w=${q.w}&q=${q.q}&smart=${q.smart}&fmt=${q.fmt}&rtoken=${encodeURIComponent(rToken)}&ts=${Date.now()}`;
+      // Same-origin HttpOnly cookie (ab_rtoken) authenticates stream automatically — zero token leaked in URL!
+      const url = `/api/remote/stream?w=${q.w}&q=${q.q}&smart=${q.smart}&fmt=${q.fmt}&ts=${Date.now()}`;
       img.onload = () => {
         $('screenMsg').classList.add('hidden');
         updateBadge(true);
@@ -558,7 +559,7 @@ enum RemoteClientHtml {
         updateBadge(false);
         // Check why stream broke (auth vs permission vs network)
         try {
-          const r = await fetch(`/api/remote/info`, { headers: authHeaders() });
+          const r = await fetch(`/api/remote/info`, { credentials: 'same-origin', headers: authHeaders() });
           if (r.status === 401) { showLock('验证已失效，请重新输入密码'); return; }
           const info = await r.json().catch(() => ({}));
           if (info.captureError) {
@@ -893,9 +894,7 @@ enum RemoteClientHtml {
     };
 
     $('logoutBtn').onclick = async () => {
-      await fetch('/api/remote/logout', { method: 'POST', headers: authHeaders() }).catch(() => {});
-      rToken = '';
-      localStorage.removeItem('ab_remote_tok');
+      await fetch('/api/remote/logout', { method: 'POST', credentials: 'same-origin', headers: authHeaders() }).catch(() => {});
       showLock('已安全锁定会话');
     };
 
