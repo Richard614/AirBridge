@@ -248,11 +248,13 @@ public class NetworkEngine
                 return true;
             if (!Headers.TryGetValue("host", out var hostRaw) || string.IsNullOrWhiteSpace(hostRaw))
                 return false;
-            var originHost = originRaw.Trim().ToLowerInvariant()
-                .Replace("https://", "")
-                .Replace("http://", "")
-                .Split('/')[0];
-            return originHost == hostRaw.Trim().ToLowerInvariant();
+            var lowOrigin = originRaw.Trim().ToLowerInvariant();
+            bool isHttps = lowOrigin.StartsWith("https://");
+            var originHost = lowOrigin.Replace("https://", "").Replace("http://", "").Split('/')[0];
+            var hostNorm = hostRaw.Trim().ToLowerInvariant();
+            string StripDefault(string a) =>
+                (isHttps && a.EndsWith(":443")) ? a[..^4] : ((!isHttps && a.EndsWith(":80")) ? a[..^3] : a);
+            return StripDefault(originHost) == StripDefault(hostNorm);
         }
     }
 
@@ -426,7 +428,7 @@ public class NetworkEngine
 
         var peerId = $"android_{remoteIp}";
         var (contacts, _, _) = _store.Snapshot();
-        var existing = contacts.FirstOrDefault(c => c.Id == peerId || c.LastIp == remoteIp);
+        var existing = contacts.FirstOrDefault(c => c.Id == peerId || c.LastIp == remoteIp || (c.PeerKind == WinPeerKind.AndroidApp && c.Name == sender));
         HandleIncomingTextSideEffects(text, existing?.Name ?? sender, allowAutoOpen: existing != null || IsTailscaleIp(remoteIp));
 
         var item = new WinTransferItem

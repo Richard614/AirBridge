@@ -145,11 +145,18 @@ class HttpBridgeServer(
             if (originRaw.isEmpty()) return true
             val hostRaw = headers["host"]?.trim()?.lowercase(Locale.US) ?: return false
             if (hostRaw.isEmpty()) return false
-            val originHost = originRaw.lowercase(Locale.US)
+            val lowOrigin = originRaw.lowercase(Locale.US)
+            val isHttps = lowOrigin.startsWith("https://")
+            val originHost = lowOrigin
                 .removePrefix("https://")
                 .removePrefix("http://")
                 .substringBefore('/')
-            return originHost == hostRaw
+            fun stripDefault(a: String): String = when {
+                isHttps && a.endsWith(":443") -> a.dropLast(4)
+                !isHttps && a.endsWith(":80") -> a.dropLast(3)
+                else -> a
+            }
+            return stripDefault(originHost) == stripDefault(hostRaw)
         }
     }
 

@@ -414,7 +414,7 @@ final class NetworkEngine: NSObject {
             return fallbackIp
         }
 
-        /// Reject cross-site browser CSRF requests (when Origin header is present and does not match Host).
+        /// Reject cross-site browser CSRF requests (normalizing default :80 / :443 ports so valid proxies never false-403).
         func isSameOriginOrNonBrowser() -> Bool {
             guard let originRaw = headers["origin"]?.trimmingCharacters(in: .whitespaces), !originRaw.isEmpty else {
                 return true
@@ -422,11 +422,18 @@ final class NetworkEngine: NSObject {
             guard let hostRaw = headers["host"]?.trimmingCharacters(in: .whitespaces).lowercased(), !hostRaw.isEmpty else {
                 return false
             }
-            let originHostPort = originRaw.lowercased()
+            let lowOrigin = originRaw.lowercased()
+            let isHttps = lowOrigin.hasPrefix("https://")
+            let originAuthority = lowOrigin
                 .replacingOccurrences(of: "https://", with: "")
                 .replacingOccurrences(of: "http://", with: "")
                 .split(separator: "/").first.map(String.init) ?? ""
-            return originHostPort == hostRaw
+            func stripDefaultPort(_ authority: String) -> String {
+                if isHttps && authority.hasSuffix(":443") { return String(authority.dropLast(4)) }
+                if !isHttps && authority.hasSuffix(":80") { return String(authority.dropLast(3)) }
+                return authority
+            }
+            return stripDefaultPort(originAuthority) == stripDefaultPort(hostRaw)
         }
     }
 
@@ -785,7 +792,9 @@ final class NetworkEngine: NSObject {
         }
 
         let peerId = "android_\(remoteIp)"
-        let existingContact = store.contacts.first { $0.id == peerId || $0.lastIp == remoteIp }
+        let existingContact = store.contacts.first {
+            $0.id == peerId || $0.lastIp == remoteIp || ($0.peerKind == .androidApp && $0.name == sender)
+        }
         let allowAutoOpen = (existingContact != nil) || Self.isTailscaleIp(remoteIp) || store.isValidRemoteToken(req.extractRemoteToken())
         handleIncomingTextSideEffects(text: text, sender: existingContact?.name ?? sender, allowAutoOpen: allowAutoOpen)
         let item = MacTransferItem(
