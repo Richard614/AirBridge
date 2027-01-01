@@ -51,8 +51,8 @@ jobs:
             gh release upload latest AirBridge-latest.apk --clobber
           else
             gh release create latest AirBridge-latest.apk \
-              --title "AirBridge 灵犀隔空 最新版" \
-              --notes "直接下载对应平台安装包即可：\n- Android 手机：AirBridge-latest.apk\n- Windows 10/11：AirBridge-Windows.exe（免安装绿色单文件，双击即用）\n- macOS (Apple Silicon)：本机运行 macos-app/build_mac_app.sh 12 秒原生编译"
+              --title "AirBridge 灵犀隔空 最新版 (v1.2)" \
+              --notes "直接下载对应平台安装包：\n- Android 手机：AirBridge-latest.apk（支持局域网 1 秒自动发现、5G Tailscale 远程双向无损互传与一键远程控制）\n- Windows 10/11：AirBridge-Windows.exe（免安装绿色单文件，SmartScreen 蓝窗点「更多信息 → 仍要运行」；如搜不到手机点左侧「一键放行防火墙」）\n- macOS (Apple Silicon)：AirBridge-macOS-arm64.zip / DMG（解压拖入 Applications；如提示无法验证开发者，终端执行一次 xattr -cr \"/Applications/灵犀隔空.app\" 即可运行）\n- iPhone / iPad：无需安装，Safari 扫码打开并「添加到主屏幕」即用"
           fi
 
   build-windows-exe:
